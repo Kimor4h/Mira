@@ -1,0 +1,104 @@
+@import "tailwindcss";
+@import "../components/motion/motion.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --mira-bg: #e7eaf0;
+  --mira-surface: #f8f9fc;
+  --mira-surface-subtle: #eff2f7;
+  --mira-tile: #f6f7fa;
+  --mira-border: rgba(15, 23, 42, 0.06);
+  --mira-border-strong: rgba(15, 23, 42, 0.12);
+  --mira-text: #181c25;
+  --mira-text-secondary: #4b5563;
+  --mira-text-muted: #7c8594;
+  --mira-accent: #2563eb;
+  --mira-accent-soft: rgba(37, 99, 235, 0.12);
+}
+
+.dark {
+  --mira-bg: #11141c;
+  --mira-surface: #1b1f2b;
+  --mira-surface-subtle: #232837;
+  --mira-tile: #1e2330;
+  --mira-border: rgba(255, 255, 255, 0.065);
+  --mira-border-strong: rgba(255, 255, 255, 0.13);
+  --mira-text: #f1f5f9;
+  --mira-text-secondary: #cbd5e1;
+  --mira-text-muted: #8b95a7;
+  --mira-accent: #3b82f6;
+  --mira-accent-soft: rgba(59, 130, 246, 0.18);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+  }
+
+  body {
+    background-color: var(--mira-bg);
+    color: var(--mira-text);
+    font-size: 13px;
+    font-family:
+      "Segoe UI Variable",
+      "Segoe UI",
+      "Microsoft YaHei UI",
+      "PingFang SC",
+      "Noto Sans CJK SC",
+      "Source Han Sans SC",
+      system-ui,
+      -apple-system,
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    user-select: none;
+  }
+}
+
+.mira-surface {
+  background-color: var(--mira-surface);
+  border: 1px solid var(--mira-border);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.035),
+    0 10px 26px -18px rgba(15, 23, 42, 0.16);
+}
+
+.dark .mira-surface {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.045),
+    0 10px 26px -16px rgba(0, 0, 0, 0.55);
+}
+
+.mira-surface-subtle {
+  background-color: var(--mira-surface-subtle);
+  border: 1px solid var(--mira-border);
+}
+
+.mira-tile {
+  background-color: var(--mira-tile);
+  border: 1px solid var(--mira-border);
+  box-shadow: 0 4px 14px -10px rgba(15, 23, 42, 0.22);
+}
+
+.dark .mira-tile {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 6px 16px -10px rgba(0, 0, 0, 0.55);
+}
+
+.mira-selectable {
+  user-select: text;
+}
+
+.mira-scroll-clean {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.mira-scroll-clean::-webkit-scrollbar {
+  display: none;
+}

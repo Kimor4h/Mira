@@ -1,0 +1,2 @@
+# Normalize text files so Windows and Unix contributors produce clean diffs.
+* text=auto eol=lf

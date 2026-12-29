@@ -1,0 +1,323 @@
+use super::*;
+use serde_json::json;
+
+#[test]
+fn transient_poll_then_cancellation_during_redemption_preserves_vault() {
+    let store = vault();
+    store.set_secret(b"previous session").unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut requests = 0;
+    let result = sign_in(
+        &store,
+        Duration::from_secs(90),
+        CANCELABLE_POLL_SLICE,
+        &cancel,
+        |_, lifetime| {
+            assert_eq!(lifetime, Duration::from_secs(90));
+            Ok(())
+        },
+        &mut |url, signature, limit| {
+            requests += 1;
+            match requests {
+                1 => {
+                    assert_eq!(limit, Duration::from_secs(15));
+                    Ok(json_reply(json!({"code":0, "timeout":600,
+                        "loginUrl":"https://account.xiaomi.com/challenge",
+                        "lp":"https://account.xiaomi.com/status"})))
+                }
+                2 | 3 => {
+                    assert_eq!(url, "https://account.xiaomi.com/status");
+                    assert_eq!(limit, Duration::from_secs(3));
+                    assert!(signature.is_none());
+                    if requests == 2 {
+                        return Ok(Reply {
+                            status: 504,
+                            body: vec![],
+                            token: None,
+                        });
+                    }
+                    Ok(json_reply(json!({"code":0,"nonce":47,"userId":873,
+                        "location":"https://sts-idm.api.io.mi.com/sts",
+                        "ssecurity": STANDARD.encode(b"local-only"), "cUserId":"mock-client"})))
+                }
+                4 => {
+                    assert!(signature.is_some());
+                    assert_eq!(limit, Duration::from_secs(15));
+                    cancel.store(true, Ordering::Relaxed);
+                    Ok(Reply {
+                        status: 200,
+                        body: vec![],
+                        token: Some("local-session".into()),
+                    })
+                }
+                _ => panic!("unexpected request after cancellation"),
+            }
+        },
+    );
+    assert_eq!(requests, 4);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(store.get_secret().unwrap(), b"previous session");
+}
+
+fn vault() -> Entry {
+    mock_entry()
+}
+
+fn json_reply(value: Value) -> Reply {
+    Reply {
+        status: 200,
+        body: format!("&&&START&&&{value}").into_bytes(),
+        token: None,
+    }
+}
+
+fn start() -> Reply {
+    json_reply(json!({"code":0, "timeout":900,
+        "loginUrl":"https://account.xiaomi.com/qr?example=1",
+        "lp":"https://c.account.xiaomi.com/poll?example=2"}))
+}
+
+fn grant() -> Value {
+    json!({"code":0,"location":"https://sts-idm.api.io.mi.com/sts?example=3",
+        "nonce":123,"ssecurity":STANDARD.encode(b"test"),"userId":"456","cUserId":"example",
+        "passToken":"synthetic-pass-token"})
+}
+
+fn synthetic_login(store: &Entry) -> io::Result<()> {
+    let mut step = 0;
+    let cancel = AtomicBool::new(false);
+    sign_in(
+        store,
+        MAX_AGE,
+        DEFAULT_POLL_SLICE,
+        &cancel,
+        |url, duration| {
+            assert_eq!(url, "https://account.xiaomi.com/qr?example=1");
+            assert_eq!(duration, MAX_AGE);
+            Ok(())
+        },
+        &mut |url, sign, limit| {
+            step += 1;
+            match step {
+                1 => {
+                    assert_eq!(url, START);
+                    Ok(start())
+                }
+                2 => {
+                    assert_eq!(url, "https://c.account.xiaomi.com/poll?example=2");
+                    assert_eq!(limit, Duration::from_secs(50));
+                    assert!(sign.is_none());
+                    Ok(json_reply(grant()))
+                }
+                3 => {
+                    assert_eq!(url, "https://sts-idm.api.io.mi.com/sts?example=3");
+                    assert_eq!(
+                        STANDARD.decode(sign.unwrap()).unwrap(),
+                        [
+                            76, 23, 133, 214, 11, 97, 239, 133, 138, 124, 117, 106, 131, 54, 195,
+                            40, 162, 20, 227, 98
+                        ]
+                    );
+                    Ok(Reply {
+                        status: 200,
+                        body: vec![],
+                        token: Some("test-token=".into()),
+                    })
+                }
+                _ => panic!("unexpected repeat exchange"),
+            }
+        },
+    )
+}
+
+#[test]
+fn complete_login_keeps_only_service_session_and_logout_is_idempotent() {
+    let store = vault();
+    assert!(load(&store).unwrap().is_none());
+    synthetic_login(&store).unwrap();
+    let saved = load(&store).unwrap().unwrap();
+    assert_eq!(saved.user_id, "456");
+    let bytes = store.get_secret().unwrap();
+    let raw = String::from_utf8(bytes).unwrap();
+    for private in ["discard-me", "example=", "nonce", "passToken"] {
+        assert!(!raw.contains(private));
+    }
+    remove(&store).unwrap();
+    remove(&store).unwrap();
+    assert!(load(&store).unwrap().is_none());
+}
+
+#[test]
+fn restricts_login_poll_and_redemption_urls() {
+    for bad in [
+        "http://account.xiaomi.com/",
+        "https://account.xiaomi.com.evil.test/",
+        "https://user@sub.account.xiaomi.com/",
+        "https://account.xiaomi.com:444/",
+        "https://evil.test/#.account.xiaomi.com",
+        "https://notaccount.xiaomi.com/",
+    ] {
+        assert!(checked_url(bad, false).is_err());
+    }
+    for bad in [
+        "https://sts-idm.api.io.mi.com/other",
+        "https://account.xiaomi.com/sts",
+        "https://sts-idm.api.io.mi.com.evil.test/sts",
+        "https://sts-idm.api.io.mi.com:80/sts",
+    ] {
+        let mut data = grant();
+        data["location"] = json!(bad);
+        assert!(redeem(&data, &mut |_, _, _| panic!("must reject before request")).is_err());
+    }
+}
+
+#[test]
+fn cancellation_and_expiry_preserve_the_previous_session() {
+    let store = vault();
+    synthetic_login(&store).unwrap();
+    let before = store.get_secret().unwrap();
+    let never = AtomicBool::new(false);
+    let cancelled = sign_in(
+        &store,
+        MAX_AGE,
+        DEFAULT_POLL_SLICE,
+        &never,
+        |_, _| Err(io::Error::other("cancel")),
+        &mut |url, _, _| {
+            assert_eq!(url, START);
+            Ok(start())
+        },
+    );
+    assert!(cancelled.is_err());
+    let expired = sign_in(
+        &store,
+        Duration::from_millis(20),
+        DEFAULT_POLL_SLICE,
+        &never,
+        |_, _| Ok(()),
+        &mut |url, _, _| {
+            if url == START {
+                Ok(start())
+            } else {
+                Ok(json_reply(json!({"code":1})))
+            }
+        },
+    );
+    assert_eq!(expired.unwrap_err().to_string(), EXPIRED);
+    assert_eq!(store.get_secret().unwrap(), before);
+}
+
+#[test]
+fn cancel_flag_aborts_before_start_during_poll_and_before_saving() {
+    let store = vault();
+    synthetic_login(&store).unwrap();
+    let before = store.get_secret().unwrap();
+
+    // Cancelled before requesting QR challenge
+    let pre = AtomicBool::new(true);
+    let err = sign_in(
+        &store,
+        MAX_AGE,
+        CANCELABLE_POLL_SLICE,
+        &pre,
+        |_, _| panic!("must not show QR when already cancelled"),
+        &mut |_, _, _| panic!("must not hit network when already cancelled"),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+    // Cancelled during polling uses bounded cancelable poll slice
+    let during = AtomicBool::new(false);
+    let err = sign_in(
+        &store,
+        MAX_AGE,
+        CANCELABLE_POLL_SLICE,
+        &during,
+        |_, _| Ok(()),
+        &mut |url, _, limit| {
+            if url == START {
+                Ok(start())
+            } else {
+                assert_eq!(limit, CANCELABLE_POLL_SLICE);
+                during.store(true, Ordering::Relaxed);
+                Ok(json_reply(grant()))
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(store.get_secret().unwrap(), before);
+}
+
+#[test]
+fn token_exchange_rejects_redirects_missing_tokens_and_injection() {
+    for (status, token) in [
+        (302, Some("redirect")),
+        (200, None),
+        (200, Some("a;b")),
+        (200, Some("x\ry")),
+    ] {
+        let result = redeem(&grant(), &mut |_, _, _| {
+            Ok(Reply {
+                status,
+                body: vec![],
+                token: token.map(String::from),
+            })
+        });
+        assert!(result.is_err());
+    }
+    let mut headers = HeaderMap::new();
+    headers.append("set-cookie", "unrelated=value; Secure".parse().unwrap());
+    headers.append(
+        "set-cookie",
+        "serviceToken=test==; HttpOnly".parse().unwrap(),
+    );
+    assert_eq!(service_token(&headers).as_deref(), Some("test=="));
+}
+
+#[test]
+fn malformed_data_and_vault_failures_do_not_leak_payloads() {
+    let store = vault();
+    store.set_secret(b"broken-private-data").unwrap();
+    let error = load(&store).err().unwrap();
+    assert!(!error.to_string().contains("private-data"));
+    remove(&store).unwrap();
+    let result = challenge(&json_reply(
+        json!({"code":42, "description":"private-data"}),
+    ));
+    assert!(!result.err().unwrap().to_string().contains("private-data"));
+    for key in ["nonce", "ssecurity", "cUserId", "userId"] {
+        let mut data = grant();
+        data[key] = json!("invalid;data");
+        assert!(redeem(&data, &mut |_, _, _| panic!("invalid grant")).is_err());
+    }
+}
+
+#[test]
+#[ignore = "opt-in: request an anonymous QR challenge, never display or poll it"]
+fn live_challenge() -> io::Result<()> {
+    if std::env::var("MIRA_TEST_QR").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let qr = challenge(&request(&agent(), START, None, REQUEST_LIMIT)?)?;
+    assert!(qrcode::QrCode::new(&qr.login).is_ok());
+    assert!(qr.lifetime <= MAX_AGE);
+    Ok(())
+}
+
+#[test]
+#[ignore = "opt-in: round-trip a synthetic session under an isolated OS vault entry"]
+fn system_vault() -> io::Result<()> {
+    if std::env::var("MIRA_TEST_VAULT").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let service = format!("mira.test.{}", std::process::id());
+    let store = vault_entry(&service, "synthetic").map_err(|_| io::Error::other(VAULT))?;
+    assert!(load(&store)?.is_none());
+    synthetic_login(&store)?;
+    let read = load(&store);
+    remove(&store)?;
+    assert!(read?.is_some());
+    assert!(load(&store)?.is_none());
+    Ok(())
+}

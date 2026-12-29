@@ -1,0 +1,10 @@
+# Rust build output (keep Cargo.lock for the application)
+target/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+credentials.json
+*.key
+*.pfx

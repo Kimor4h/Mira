@@ -1,0 +1,363 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppShell } from "@/components/layout/AppShell";
+import { ToastStack } from "@/components/motion/ToastStack";
+import { SharingConsentModal } from "@/components/settings/SharingConsentModal";
+import { useDaemonStatus } from "@/hooks/useDaemonStatus";
+import { useDiscovery } from "@/hooks/useDiscovery";
+import { useDoctor } from "@/hooks/useDoctor";
+import { useQrLogin } from "@/hooks/useQrLogin";
+import { useSettings } from "@/hooks/useSettings";
+import { useTheme } from "@/hooks/useTheme";
+import { useToasts } from "@/hooks/useToasts";
+import { isDaemonStateUnknown } from "@/lib/daemonState";
+import { AccountPage } from "@/pages/AccountPage";
+import { DevicesPage } from "@/pages/DevicesPage";
+import { DoctorPage } from "@/pages/DoctorPage";
+import { HomePanel, type SharingToggle } from "@/pages/HomePanel";
+import { SettingsPage } from "@/pages/SettingsPage";
+import type { ConfigDto, NavTab } from "@/types/mira";
+
+const MOTION_STORAGE_KEY = "mira.desktop.reduced_motion";
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [pendingQuickConsent, setPendingQuickConsent] = useState<{
+    config: ConfigDto;
+    expectedRevision: string;
+  } | null>(null);
+  const [animateDockPop, setAnimateDockPop] = useState(false);
+  const [newlyConnectedKeys, setNewlyConnectedKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const prevConnectedKeys = useRef<Set<string> | null>(null);
+  const dockPopTimerRef = useRef<number | null>(null);
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(MOTION_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const { mode: theme, setMode: setTheme } = useTheme();
+  const toasts = useToasts();
+  const daemon = useDaemonStatus();
+  const discovery = useDiscovery();
+  const doctor = useDoctor();
+
+  useEffect(() => {
+    document.documentElement.dataset.reducedMotion = reducedMotion ? "true" : "false";
+    try {
+      localStorage.setItem(MOTION_STORAGE_KEY, reducedMotion ? "1" : "0");
+    } catch {
+      // Ignore storage access errors.
+    }
+  }, [reducedMotion]);
+
+  const handleStateChanged = useCallback(() => {
+    void daemon.refresh();
+  }, [daemon.refresh]);
+
+  const settings = useSettings({
+    onApplied: handleStateChanged,
+    onNotify: toasts.push,
+  });
+
+  const handleAccountChanged = useCallback(() => {
+    void daemon.refresh();
+    void settings.reload();
+  }, [daemon.refresh, settings.reload]);
+
+  const account = useQrLogin({ onAccountChanged: handleAccountChanged });
+  const sessionSaved = Boolean(account.overview?.session_saved);
+  const deviceReady = Boolean(account.overview?.device_ready);
+  const daemonUnknown = isDaemonStateUnknown(
+    daemon.snapshot,
+    daemon.ipcUnknown,
+    settings.snapshot?.daemon_state,
+  );
+  const daemonRunning = Boolean(daemon.snapshot?.pid) && !daemonUnknown;
+
+  // When live daemon IPC recovers, clear stale `unknown` status and resolved shutdown warnings.
+  useEffect(() => {
+    if (daemon.snapshot && !daemon.ipcUnknown) {
+      settings.syncDaemonStatus(daemon.snapshot);
+    }
+  }, [daemon.ipcUnknown, daemon.snapshot, settings.syncDaemonStatus]);
+
+  useEffect(() => {
+    return () => {
+      if (dockPopTimerRef.current !== null) {
+        window.clearTimeout(dockPopTimerRef.current);
+        dockPopTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Trigger the jelly pop-in ONLY when devices genuinely transition into connected state,
+  // never when merely returning to HomePanel from a sub-page.
+  useEffect(() => {
+    if (!daemon.snapshot) return;
+    const currentKeys = new Set(
+      daemon.snapshot.devices.map(
+        (d) => `${d.name ?? "unnamed"}:${d.device_type}`,
+      ),
+    );
+    const previous = prevConnectedKeys.current;
+    prevConnectedKeys.current = currentKeys;
+
+    if (previous === null) {
+      // Initial snapshot on startup: render calmly without re-triggering pop.
+      return;
+    }
+
+    const joined = new Set<string>();
+    for (const key of currentKeys) {
+      if (!previous.has(key)) joined.add(key);
+    }
+
+    if (joined.size === 0) return;
+
+    if (dockPopTimerRef.current !== null) {
+      window.clearTimeout(dockPopTimerRef.current);
+    }
+
+    const dockJustAppeared = previous.size === 0 && currentKeys.size > 0;
+    setAnimateDockPop(dockJustAppeared);
+    setNewlyConnectedKeys(joined);
+
+    dockPopTimerRef.current = window.setTimeout(() => {
+      dockPopTimerRef.current = null;
+      setAnimateDockPop(false);
+      setNewlyConnectedKeys(new Set());
+    }, 700);
+  }, [daemon.snapshot]);
+
+  const knownDevices = useMemo(() => {
+    return [
+      ...(daemon.snapshot?.devices ?? []),
+      ...(discovery.report?.devices ?? []),
+      ...(doctor.report?.discovery.devices ?? []),
+    ];
+  }, [
+    daemon.snapshot?.devices,
+    discovery.report?.devices,
+    doctor.report?.discovery.devices,
+  ]);
+
+  const handleSelectTargetDevice = useCallback(
+    (name: string) => {
+      settings.updateDraft({ name });
+      setActiveTab("settings");
+      toasts.push(
+        "info",
+        "已预填目标设备",
+        `已将「${name}」填入配置，请在设置页核对后保存。`,
+      );
+    },
+    [settings.updateDraft, toasts.push],
+  );
+
+  const handleSwitchMode = useCallback(
+    (mode: "auto" | "named") => {
+      if (mode === "auto") {
+        settings.updateDraft({ name: null });
+      } else {
+        const suggested =
+          settings.draft.name ??
+          knownDevices.find((d) => d.name?.trim())?.name?.trim() ??
+          "";
+        settings.updateDraft({ name: suggested });
+      }
+      setActiveTab("settings");
+    },
+    [knownDevices, settings],
+  );
+
+  const handleQuickToggleSharing = useCallback(
+    (kind: SharingToggle, enabled: boolean) => {
+      if (settings.loading || !settings.snapshot) return;
+
+      const current = settings.snapshot.config;
+      const expectedRevision = settings.snapshot.config_revision;
+      const authorized = settings.snapshot.sharing_authorized;
+      if (!enabled) {
+        if (kind === "clipboard") {
+          const next: ConfigDto = {
+            ...current,
+            clipboard: false,
+            long_text: false,
+            images: false,
+            files: null,
+          };
+          // Disabling clipboard saves directly (Rust enforces revision & stops old daemon first).
+          void settings.saveConfig(next, "save_only", true, expectedRevision);
+          return;
+        }
+
+        const next: ConfigDto = { ...current, [kind]: false };
+        // If live daemon still has stale sharing while disk config already has it off (or scope
+        // is not currently authorized), stop/restart via save_only instead of shrink_consent.
+        const mode =
+          current.clipboard && current[kind] && authorized
+            ? "shrink_consent"
+            : "save_only";
+        void settings.saveConfig(next, mode, true, expectedRevision);
+        return;
+      }
+
+      const next: ConfigDto = { ...current, clipboard: true, [kind]: true };
+
+      if (!sessionSaved) {
+        toasts.push(
+          "info",
+          "请先登录小米账号",
+          "完成扫码登录后即可开启剪贴板同步。",
+        );
+        return;
+      }
+
+      // Enabling or expanding sharing pops the explicit consent modal right over HomePanel.
+      setPendingQuickConsent({ config: next, expectedRevision });
+    },
+    [sessionSaved, settings, toasts],
+  );
+
+  const handleConfirmQuickConsent = useCallback(async () => {
+    if (!pendingQuickConsent) return;
+    await settings.saveConfig(
+      pendingQuickConsent.config,
+      "explicit_consent",
+      true,
+      pendingQuickConsent.expectedRevision,
+    );
+    setPendingQuickConsent(null);
+  }, [pendingQuickConsent, settings]);
+
+  useEffect(() => {
+    if (account.notice) {
+      toasts.push("success", "操作完成", account.notice);
+    }
+  }, [account.notice, toasts.push]);
+
+  useEffect(() => {
+    if (account.error) {
+      toasts.push("error", "账号操作失败", account.error);
+    }
+  }, [account.error, toasts.push]);
+
+  useEffect(() => {
+    if (daemon.error) {
+      toasts.push("error", "后台控制失败", daemon.error);
+    }
+  }, [daemon.error, toasts.push]);
+
+  return (
+    <>
+      <AppShell activeTab={activeTab} onBack={() => setActiveTab("home")}>
+        {activeTab === "home" && (
+          <HomePanel
+            daemon={daemon.snapshot}
+            daemonUnknown={daemonUnknown}
+            daemonBusy={daemon.busyAction}
+            sessionSaved={sessionSaved}
+            deviceReady={deviceReady}
+            config={settings.snapshot?.config ?? settings.draft}
+            settingsLoading={settings.loading || settings.snapshot === null}
+            sharingAuthorized={Boolean(settings.snapshot?.sharing_authorized)}
+            sharingShutdownUnconfirmed={settings.sharingShutdownUnconfirmed}
+            savingConfig={settings.saving}
+            scanning={discovery.scanning}
+            animateDockPop={animateDockPop}
+            newlyConnectedKeys={newlyConnectedKeys}
+            onToggleDaemon={(start) => void (start ? daemon.start() : daemon.stop())}
+            onRestartDaemon={() => void daemon.restart()}
+            onSwitchMode={handleSwitchMode}
+            onQuickToggleSharing={handleQuickToggleSharing}
+            onScan={() => void discovery.scan(5)}
+            onNavigate={setActiveTab}
+          />
+        )}
+
+        {activeTab === "devices" && (
+          <DevicesPage
+            daemon={daemon.snapshot}
+            daemonUnknown={daemonUnknown}
+            discovery={discovery.report}
+            scanning={discovery.scanning}
+            discoveryError={discovery.error}
+            lastScannedAt={discovery.lastScannedAt}
+            onScan={() => void discovery.scan(5)}
+            onSelectTargetDevice={handleSelectTargetDevice}
+          />
+        )}
+
+        {activeTab === "account" && (
+          <AccountPage
+            overview={account.overview}
+            loading={account.loading}
+            busyAction={account.busyAction}
+            autoStartDaemon={account.autoStartDaemon}
+            activeLoginAutoStart={account.activeLoginAutoStart}
+            onAutoStartDaemonChange={account.setAutoStartDaemon}
+            loginEvent={account.loginEvent}
+            remainingSecs={account.remainingSecs}
+            isLoginInProgress={account.isLoginInProgress}
+            daemonRunning={daemonRunning}
+            error={account.error}
+            notice={account.notice}
+            onStartLogin={(autoStart) => void account.startLogin(autoStart)}
+            onCancelLogin={() => void account.cancelLogin()}
+            onCheckCert={() => void account.checkCert()}
+            onEnrollCert={() => void account.enrollCert()}
+            onLogout={() => void account.logout()}
+          />
+        )}
+
+        {activeTab === "settings" && (
+          <SettingsPage
+            snapshot={settings.snapshot}
+            draft={settings.draft}
+            loading={settings.loading}
+            saving={settings.saving}
+            togglingAutostart={settings.togglingAutostart}
+            error={settings.error}
+            knownDevices={knownDevices}
+            theme={theme}
+            reducedMotion={reducedMotion}
+            onThemeChange={setTheme}
+            onToggleReducedMotion={() => setReducedMotion((prev) => !prev)}
+            onUpdateDraft={settings.updateDraft}
+            onResetDraft={settings.resetDraft}
+            onSave={settings.save}
+            onToggleAutostart={(enabled) => void settings.toggleAutostart(enabled)}
+            onToggleMinimizeToTray={(enabled) =>
+              void settings.toggleMinimizeToTray(enabled)
+            }
+            onPickFilesFolder={() => void settings.pickFilesFolder()}
+          />
+        )}
+
+        {activeTab === "doctor" && (
+          <DoctorPage
+            report={doctor.report}
+            running={doctor.running}
+            error={doctor.error}
+            lastRunAt={doctor.lastRunAt}
+            onRun={() => void doctor.run(5)}
+          />
+        )}
+      </AppShell>
+
+      <SharingConsentModal
+        open={pendingQuickConsent !== null}
+        config={pendingQuickConsent?.config ?? settings.draft}
+        busy={settings.saving}
+        onCancel={() => setPendingQuickConsent(null)}
+        onConfirmAuthorize={() => void handleConfirmQuickConsent()}
+      />
+
+      <ToastStack items={toasts.items} onDismiss={toasts.dismiss} />
+    </>
+  );
+}

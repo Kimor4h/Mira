@@ -1,0 +1,202 @@
+:root {
+  --ease-spring: cubic-bezier(0.34, 1.48, 0.64, 1);
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-tactile: cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+@keyframes mira-page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes mira-radar-ring {
+  0% {
+    transform: scale(0.65);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(1.85);
+    opacity: 0;
+  }
+}
+
+@keyframes mira-breath {
+  0%,
+  100% {
+    transform: scale(0.94);
+    opacity: 0.75;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 1;
+  }
+}
+
+@keyframes mira-toast-enter {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mira-jelly-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.84, 0.72) translateY(-8px);
+  }
+  45% {
+    opacity: 1;
+    transform: scale(1.045, 0.94) translateY(2px);
+  }
+  70% {
+    transform: scale(0.975, 1.03) translateY(-1px);
+  }
+  86% {
+    transform: scale(1.01, 0.992) translateY(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1, 1) translateY(0);
+  }
+}
+
+@keyframes mira-jelly-bubble {
+  0% {
+    opacity: 0;
+    transform: scale(0.45);
+  }
+  48% {
+    opacity: 1;
+    transform: scale(1.14, 0.88);
+  }
+  72% {
+    transform: scale(0.93, 1.07);
+  }
+  88% {
+    transform: scale(1.03, 0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1, 1);
+  }
+}
+
+.mira-page-enter {
+  animation: mira-page-enter 160ms var(--ease-out-expo);
+}
+
+.mira-pressable {
+  transition:
+    transform 160ms var(--ease-spring),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    box-shadow 180ms ease;
+}
+
+.mira-pressable:not(:disabled):active {
+  transform: scale(0.965);
+}
+
+.mira-card-hover {
+  transition:
+    transform 220ms var(--ease-out-expo),
+    border-color 180ms ease,
+    box-shadow 220ms ease;
+}
+
+.mira-card-hover:hover {
+  transform: translateY(-1px);
+  border-color: var(--mira-border-strong);
+  box-shadow: 0 6px 20px -12px rgba(15, 23, 42, 0.25);
+}
+
+.mira-radar-ring {
+  animation: mira-radar-ring 1.8s var(--ease-out-expo) infinite;
+}
+
+.mira-radar-ring-delayed {
+  animation: mira-radar-ring 1.8s var(--ease-out-expo) 0.65s infinite;
+}
+
+.mira-breath {
+  animation: mira-breath 2.6s ease-in-out infinite;
+}
+
+.mira-toast-enter {
+  animation: mira-toast-enter 280ms var(--ease-spring) both;
+}
+
+.mira-jelly-in {
+  transform-origin: top center;
+  animation: mira-jelly-in 520ms var(--ease-out-expo) both;
+}
+
+.mira-jelly-bubble {
+  animation: mira-jelly-bubble 480ms var(--ease-out-expo) both;
+}
+
+.mira-dock-shell {
+  display: grid;
+  transition:
+    grid-template-rows 420ms var(--ease-spring),
+    opacity 240ms ease,
+    margin-top 360ms var(--ease-spring);
+}
+
+.mira-dock-shell[data-open="false"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin-top: 0 !important;
+  pointer-events: none;
+}
+
+.mira-dock-shell[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mira-page-enter,
+  .mira-radar-ring,
+  .mira-radar-ring-delayed,
+  .mira-breath,
+  .mira-toast-enter,
+  .mira-jelly-in,
+  .mira-jelly-bubble {
+    animation: none !important;
+  }
+
+  .mira-pressable,
+  .mira-card-hover,
+  .mira-spring-transition,
+  .mira-dock-shell {
+    transition-duration: 0.01ms !important;
+  }
+}
+
+html[data-reduced-motion="true"] .mira-page-enter,
+html[data-reduced-motion="true"] .mira-radar-ring,
+html[data-reduced-motion="true"] .mira-radar-ring-delayed,
+html[data-reduced-motion="true"] .mira-breath,
+html[data-reduced-motion="true"] .mira-toast-enter,
+html[data-reduced-motion="true"] .mira-jelly-in,
+html[data-reduced-motion="true"] .mira-jelly-bubble {
+  animation: none !important;
+}
+
+html[data-reduced-motion="true"] .mira-pressable,
+html[data-reduced-motion="true"] .mira-card-hover,
+html[data-reduced-motion="true"] .mira-spring-transition,
+html[data-reduced-motion="true"] .mira-dock-shell {
+  transition-duration: 0.01ms !important;
+}
