@@ -42,6 +42,7 @@ arboard = { version = "3.7.0", default-features = false, features = ["wayland-da
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.5.1"
+windows = { version = "0.61.3", default-features = false, features = ["Devices_Bluetooth", "Devices_Bluetooth_Advertisement", "Foundation", "Storage_Streams"] }
 windows-native-keyring-store = { version = "1.1", default-features = false }
 widestring = "1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_System_Registry"] }
@@ -50,4 +51,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9.12"
 dbus-secret-service-keyring-store = { version = "1.1", features = ["crypto-rust"] }

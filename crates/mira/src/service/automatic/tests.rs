@@ -14,12 +14,40 @@ fn id(n: u8) -> Id {
 
 fn phone(addr: SocketAddr) -> Endpoint {
     Endpoint {
+        media: crate::discovery::Medium::Mdns.into(),
         name: None,
         addr,
         kind: PeerKind(1),
     }
 }
 use x509_cert::{Certificate, der::Decode};
+
+#[test]
+fn ble_and_pre_change_attempts_cannot_mint_recovery_leases() {
+    let now = Instant::now();
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let network = Some(Network::simulated(1));
+    let mut pool = Pool::default();
+    let mut endpoint = phone("192.168.1.20:1234".parse().unwrap());
+    endpoint.media = crate::discovery::Medium::Ble.into();
+    assert!(pool.admit(id(1), &endpoint, now));
+    assert_eq!(pool.connected(), 0);
+    pool.authenticated(id(1), *key.verifying_key(), network, now);
+    assert!(pool.recent.is_empty());
+    for i in [2, 3] {
+        assert!(pool.admit(
+            id(i),
+            &phone(SocketAddr::from(([192, 168, 1, i], 1234))),
+            now
+        ));
+    }
+    pool.authenticated(id(2), *key.verifying_key(), network, now);
+    assert_eq!(pool.recent.len(), 1);
+    pool.network_changed();
+    assert_eq!(pool.connected(), 2);
+    pool.authenticated(id(3), *key.verifying_key(), network, now);
+    assert!(pool.recent.is_empty());
+}
 
 #[test]
 fn reconnect_is_independent_and_deduplicated() {
@@ -387,10 +415,10 @@ fn stop_on_first_snapshot_prevents_dial_and_restart() {
         None,
         |_, _, tick| {
             assert!(!stop.swap(true, Ordering::Relaxed));
-            assert!(tick(Candidates::from([(
-                id(1),
-                phone("127.0.0.1:1000".parse().unwrap())
-            )]))?);
+            assert!(tick(
+                Candidates::from([(id(1), phone("127.0.0.1:1000".parse().unwrap()))]),
+                Signals::default()
+            )?);
             Ok(())
         },
     )
@@ -499,6 +527,7 @@ fn tablet_moves_to_new_endpoint_while_other_devices_remain_connected() {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let endpoint = Endpoint {
+            media: crate::discovery::Medium::Mdns.into(),
             name: Some(format!("peer-{index}")),
             addr: socket.local_addr().unwrap(),
             kind,
@@ -562,7 +591,7 @@ fn tablet_moves_to_new_endpoint_while_other_devices_remain_connected() {
         credentials::Cache::simulated(creds),
         Some(&recorder),
         |_, stopped, tick| {
-            while !stopped() && !tick(phones.clone())? {
+            while !stopped() && !tick(phones.clone(), Signals::default())? {
                 if stage.get() == 1 {
                     phones.remove(&tablet);
                 }
@@ -672,9 +701,9 @@ fn transiently_missing_files_folder_does_not_crash_automatic_dial() {
                 removed = true;
             }
             if !stopped() {
-                let _ = tick(candidates.clone())?;
+                let _ = tick(candidates.clone(), Signals::default())?;
                 stop.store(true, Ordering::Relaxed);
-                let _ = tick(candidates.clone())?;
+                let _ = tick(candidates.clone(), Signals::default())?;
             }
             Ok(())
         },

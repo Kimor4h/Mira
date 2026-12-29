@@ -1,5 +1,12 @@
 //! LAN discovery and service observation.
 use crate::advertisement;
+mod ble;
+mod network;
+mod schedule;
+mod state;
+use network::Network;
+use schedule::Schedule;
+use state::BrowseState;
 #[cfg(test)]
 mod tests;
 
@@ -13,8 +20,6 @@ use std::{
 };
 
 const SERVICE: &str = "_lyra-mdns._udp.local.";
-// Query again after six seconds instead of letting retries back off for minutes.
-const REFRESH: Duration = Duration::from_secs(6);
 const MAX_SERVICES: usize = 64;
 
 /// A device seen on the LAN. An advertisement never implies a trusted session.
@@ -29,6 +34,10 @@ pub struct Report {
     pub interfaces: usize,
     pub mdns_ipv4: usize,
     pub mdns_ipv6: usize,
+    pub ble_available: bool,
+    pub ble_extended: Option<bool>,
+    pub ble_observed: usize,
+    pub ble_endpoints: usize,
     pub unresolved: usize,
     pub local: usize,
     pub invalid: usize,
@@ -42,12 +51,16 @@ impl Report {
             "局域网发现正常。"
         } else if self.interfaces == 0 {
             "没有可用的非回环地址，请检查以太网或 Wi-Fi。"
+        } else if self.ble_observed > 0 {
+            "已收到 BLE 广播，尚未发现可用的同网端点。"
         } else if self.invalid > 0 || self.missing_endpoint > 0 {
             "已收到小米服务信息，但广播格式不完整、不兼容或缺少可用私网地址。"
         } else if self.unresolved > 0 {
             "已看到服务名称，未取得完整记录。请尝试 --timeout 15。"
         } else if self.mdns_ipv4 == 0 && self.mdns_ipv6 == 0 {
             "未能在任何接口加入 mDNS 组播，请检查网卡和 UDP 5353 绑定。"
+        } else if self.ble_available && self.ble_extended == Some(false) {
+            "请解锁设备，确认已开启设备互联且处于同一局域网；当前蓝牙不支持 BLE 5.0 扩展广播，可能无法收到手机的息屏扩展广播。"
         } else {
             "请解锁设备，确认已开启设备互联且处于同一局域网，并检查 UDP 5353 组播是否受限。"
         }
@@ -65,9 +78,50 @@ pub(crate) struct DeviceId {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Endpoint {
+    pub media: MediumSet,
     pub name: Option<String>,
     pub addr: SocketAddr,
     pub kind: PeerKind,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Medium {
+    Ble = 0x02,
+    Mdns = 0x04,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MediumSet(u8);
+impl From<Medium> for MediumSet {
+    fn from(medium: Medium) -> Self {
+        Self(medium as u8)
+    }
+}
+impl MediumSet {
+    fn insert(&mut self, medium: Medium) {
+        self.0 |= medium as u8;
+    }
+    pub(crate) fn contains(self, medium: Medium) -> bool {
+        self.0 & medium as u8 != 0
+    }
+}
+
+impl Endpoint {
+    pub(crate) fn via_mdns(&self) -> bool {
+        self.media.contains(Medium::Mdns)
+    }
+    pub(crate) fn validate_route(&self, source: IpAddr) -> io::Result<()> {
+        if self.via_mdns() {
+            return Ok(());
+        }
+        if let SocketAddr::V4(addr) = self.addr
+            && Network::current()?.allows(addr, Some(source))
+        {
+            return Ok(());
+        }
+        Err(io::Error::other("蓝牙发现的地址已不在当前子网"))
+    }
 }
 
 enum Observation {
@@ -123,118 +177,6 @@ fn usable(ip: IpAddr) -> bool {
         && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
 }
 
-#[derive(Default)]
-struct BrowseState(BTreeMap<String, Observation>);
-
-impl BrowseState {
-    fn observe(&mut self, event: ServiceEvent, local: &HashSet<IpAddr>) {
-        match event {
-            ServiceEvent::ServiceFound(_, key) => {
-                if self.0.len() < MAX_SERVICES {
-                    self.0
-                        .entry(key.to_ascii_lowercase())
-                        .or_insert(Observation::Pending);
-                }
-            }
-            ServiceEvent::ServiceResolved(service) => {
-                let status = classify(
-                    service.get_addresses().iter().map(|ip| ip.to_ip_addr()),
-                    local,
-                    service.get_property_val("AppData").flatten(),
-                );
-                let key = service.get_fullname().to_ascii_lowercase();
-                if self.0.len() < MAX_SERVICES || self.0.contains_key(&key) {
-                    self.0.insert(key, status);
-                }
-            }
-            ServiceEvent::ServiceRemoved(_, key) => {
-                self.0.remove(&key.to_ascii_lowercase());
-            }
-            _ => {}
-        }
-    }
-
-    fn notify_if_changed(
-        &self,
-        previous: &mut Vec<Device>,
-        emit: &mut OnChange<'_>,
-    ) -> io::Result<()> {
-        let current = self.snapshot(0).devices;
-        if current != *previous {
-            emit(&current)?;
-            *previous = current;
-        }
-        Ok(())
-    }
-
-    fn candidates(&self) -> Candidates {
-        let mut candidates = Candidates::new();
-        for observation in self.0.values() {
-            if let Observation::Remote(id, device, addr) = observation {
-                let key = DeviceId {
-                    device_type: device.device_type,
-                    id: *id,
-                };
-                let peer = candidates.entry(key).or_insert_with(|| Endpoint {
-                    addr: *addr,
-                    kind: PeerKind(device.device_type),
-                    name: device.name.clone(),
-                });
-                if addr.is_ipv4() {
-                    peer.addr = *addr;
-                }
-                if peer.name.is_none() {
-                    peer.name.clone_from(&device.name);
-                }
-            }
-        }
-        candidates
-    }
-
-    fn named_peer(&self, name: &str) -> io::Result<Option<Endpoint>> {
-        let mut matches = self
-            .candidates()
-            .into_values()
-            .filter(|peer| peer.name.as_deref() == Some(name));
-        let found = matches.next();
-        if matches.next().is_some() {
-            return Err(io::Error::other("发现同名设备，请先修改设备名称"));
-        }
-        Ok(found)
-    }
-
-    fn snapshot(&self, interfaces: usize) -> Report {
-        let mut result = Report {
-            interfaces,
-            ..Report::default()
-        };
-        let mut unique = BTreeMap::new();
-        for observation in self.0.values() {
-            match observation {
-                Observation::Pending => result.unresolved += 1,
-                Observation::Local => result.local += 1,
-                Observation::Invalid => result.invalid += 1,
-                Observation::NoEndpoint => result.missing_endpoint += 1,
-                Observation::Remote(id, device, _) => {
-                    unique
-                        .entry(DeviceId {
-                            device_type: device.device_type,
-                            id: *id,
-                        })
-                        .and_modify(|previous: &mut Device| {
-                            if previous.name.is_none() {
-                                previous.name.clone_from(&device.name);
-                            }
-                        })
-                        .or_insert_with(|| device.clone());
-                }
-            }
-        }
-        result.devices = unique.into_values().collect();
-        result
-    }
-}
-
 /// Browse for the full interval so a fast reply doesn't hide other devices.
 pub fn discover(timeout: Duration) -> io::Result<Report> {
     run(timeout, None, None, &|| false).map(|(report, _)| report)
@@ -257,7 +199,6 @@ pub(crate) fn find_peer(name: &str, timeout: Duration) -> io::Result<Option<Endp
 
 pub(crate) fn find_until(
     name: &str,
-
     timeout: Duration,
     stopped: &dyn Fn() -> bool,
 ) -> io::Result<Option<Endpoint>> {
@@ -268,15 +209,69 @@ pub(crate) type Candidates = BTreeMap<DeviceId, Endpoint>;
 
 enum Target<'a> {
     Named(&'a str),
-    All(&'a mut dyn FnMut(Candidates) -> io::Result<bool>),
+    All(&'a mut dyn FnMut(Candidates, Signals) -> io::Result<bool>),
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Signals {
+    pub network_changed: bool,
+    pub ble_hint: bool,
 }
 
 pub(crate) fn monitor(
     timeout: Duration,
     stopped: &dyn Fn() -> bool,
-    mut update: impl FnMut(Candidates) -> io::Result<bool>,
+    mut update: impl FnMut(Candidates, Signals) -> io::Result<bool>,
 ) -> io::Result<()> {
     run(timeout, None, Some(Target::All(&mut update)), stopped).map(|_| ())
+}
+
+const NETWORK_POLL: Duration = Duration::from_secs(2);
+const TICK: Duration = Duration::from_millis(200);
+
+struct Discovery {
+    network: Network,
+    network_epoch: u64,
+    state: BrowseState,
+    schedule: Schedule,
+}
+
+impl Discovery {
+    fn new(network: Network, now: Instant) -> Self {
+        Self {
+            network,
+            network_epoch: 0,
+            state: BrowseState::default(),
+            schedule: Schedule::new(now),
+        }
+    }
+    fn refresh(&mut self, network: Network, now: Instant) -> bool {
+        if self.network == network {
+            return false;
+        }
+        self.network_epoch += 1;
+        self.network = network;
+        self.state = BrowseState::default();
+        self.schedule = Schedule::new(now);
+        true
+    }
+}
+
+struct Mdns {
+    daemon: ServiceDaemon,
+    events: mdns_sd::Receiver<ServiceEvent>,
+}
+impl Mdns {
+    fn start(daemon: ServiceDaemon) -> io::Result<Self> {
+        let events = daemon.browse(SERVICE).map_err(io::Error::other)?;
+        Ok(Self { daemon, events })
+    }
+}
+impl Drop for Mdns {
+    fn drop(&mut self) {
+        let _ = self.daemon.stop_browse(SERVICE);
+        let _ = self.daemon.shutdown();
+    }
 }
 
 fn run(
@@ -285,107 +280,122 @@ fn run(
     mut target: Option<Target<'_>>,
     stopped: &dyn Fn() -> bool,
 ) -> io::Result<(Report, Option<Endpoint>)> {
-    let mut local = HashSet::new();
-    let mut interfaces = HashSet::new();
-    for interface in if_addrs::get_if_addrs()? {
-        let ip = interface.ip().to_canonical();
-        local.insert(ip);
-        if usable(ip) && interface.is_oper_up() {
-            interfaces.insert((interface.index, interface.name));
-        }
-    }
-    if interfaces.is_empty() {
+    let network = Network::current()?;
+    if network.up.is_empty() {
         return Ok((Report::default(), None));
     }
-    let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
-    let result =
-        browse(&daemon, &local, timeout, callback, target.as_mut(), stopped).and_then(|state| {
-            if stopped() {
-                return Ok((Report::default(), None));
-            }
-            let mut report = state.snapshot(interfaces.len());
-            let status = daemon
-                .status()
-                .map_err(io::Error::other)?
-                .recv_timeout(Duration::from_secs(1))
-                .map_err(io::Error::other)?;
-            let DaemonStatus::Running(running) = status else {
-                return Err(io::Error::other("无法读取 mDNS 组播状态"));
-            };
-            let joined =
-                |m: &mdns_sd::Membership| m.is_joined() && m.addrs().iter().copied().any(usable);
-            for interface in running.enabled_intfs() {
-                report.mdns_ipv4 += usize::from(interface.ipv4().is_some_and(joined));
-                report.mdns_ipv6 += usize::from(interface.ipv6().is_some_and(joined));
-            }
-            let endpoint = match target {
-                Some(Target::Named(name)) => state.named_peer(name)?,
-                _ => None,
-            };
-            Ok((report, endpoint))
-        });
-    let _ = daemon.stop_browse(SERVICE);
-    if let Ok(stopped) = daemon.shutdown() {
-        let _ = stopped.recv_timeout(Duration::from_millis(500));
+    let mut mdns = Mdns::start(ServiceDaemon::new().map_err(io::Error::other)?)?;
+    let mut discovery = Discovery::new(network, Instant::now());
+    browse(
+        &mut mdns,
+        &mut discovery,
+        Some(ble::BleScanner::start()),
+        timeout,
+        callback,
+        target.as_mut(),
+        stopped,
+    )?;
+    if stopped() {
+        return Ok((Report::default(), None));
     }
-    result
+    let mut report = discovery.state.snapshot(discovery.network.count());
+    let status = mdns
+        .daemon
+        .status()
+        .map_err(io::Error::other)?
+        .recv_timeout(Duration::from_secs(1))
+        .map_err(io::Error::other)?;
+    let DaemonStatus::Running(running) = status else {
+        return Err(io::Error::other("无法读取 mDNS 组播状态"));
+    };
+    let joined = |m: &mdns_sd::Membership| m.is_joined() && m.addrs().iter().copied().any(usable);
+    for interface in running.enabled_intfs() {
+        report.mdns_ipv4 += usize::from(interface.ipv4().is_some_and(joined));
+        report.mdns_ipv6 += usize::from(interface.ipv6().is_some_and(joined));
+    }
+    let endpoint = match target {
+        Some(Target::Named(name)) => discovery.state.named_peer(name)?,
+        _ => None,
+    };
+    Ok((report, endpoint))
 }
 
 fn browse(
-    daemon: &ServiceDaemon,
-    local: &HashSet<IpAddr>,
+    mdns: &mut Mdns,
+    discovery: &mut Discovery,
+    mut scanner: Option<ble::BleScanner>,
     timeout: Duration,
     mut callback: Option<&mut OnChange<'_>>,
     mut target: Option<&mut Target<'_>>,
     stopped: &dyn Fn() -> bool,
-) -> io::Result<BrowseState> {
-    let mut events = daemon.browse(SERVICE).map_err(io::Error::other)?;
-    let mut state = BrowseState::default();
+) -> io::Result<()> {
     let mut previous = Vec::new();
     let start = Instant::now();
-    let mut last_query = start;
-    while let Some(mut remaining) = timeout.checked_sub(start.elapsed()) {
-        if stopped() {
-            break;
-        }
-        if let Some(Target::All(update)) = target.as_deref_mut() {
-            remaining = remaining.min(Duration::from_millis(200));
-            if update(state.candidates())? {
-                break;
+    let mut last_check = start;
+    let mut reported_epoch = discovery.network_epoch;
+    while !stopped() {
+        let now = Instant::now();
+        if now.duration_since(last_check) >= NETWORK_POLL {
+            last_check = now;
+            if discovery.refresh(Network::current()?, now) {
+                // Replacing both receivers fences late callbacks from the old network.
+                *mdns = Mdns::start(ServiceDaemon::new().map_err(io::Error::other)?)?;
+                scanner = scanner.map(|_| ble::BleScanner::start());
             }
+        }
+        let state = &mut discovery.state;
+        state.expire(now);
+        state.ble_available = scanner.as_ref().is_some_and(ble::BleScanner::available);
+        state.ble_extended = scanner.as_ref().and_then(ble::BleScanner::extended);
+        let mut ble_hint = false;
+        for (seen, fragments) in scanner.iter().flat_map(ble::BleScanner::pending) {
+            if now.saturating_duration_since(seen) < state::BLE_TTL
+                && let Some(ad) = fragments.decode()
+                && state.observe_ble(ad, seen, &discovery.network)
+            {
+                ble_hint |= discovery.schedule.hint(now);
+            }
+        }
+        if let Some(emit) = callback.as_deref_mut() {
+            state.notify_if_changed(&mut previous, emit)?;
         }
         if let Some(Target::Named(name)) = target.as_deref() {
-            // A late advertisement can reveal a second match. Observe the entire
-            // bounded search window, but fail as soon as ambiguity is known.
-            remaining = remaining.min(Duration::from_millis(250));
             state.named_peer(name)?;
         }
-        let wait = REFRESH.saturating_sub(last_query.elapsed());
+        if start.elapsed() >= timeout {
+            break;
+        }
+        if let Some(Target::All(update)) = target.as_deref_mut()
+            && update(
+                state.candidates(),
+                Signals {
+                    network_changed: discovery.network_epoch != reported_epoch,
+                    ble_hint,
+                },
+            )?
+        {
+            break;
+        }
+        reported_epoch = discovery.network_epoch;
+        let now = Instant::now();
+        let wait = discovery.schedule.wait(now);
         if wait.is_zero() {
-            // Re-browse replaces the listener. Keep the daemon's DNS cache and TTL tracking.
-            let next = daemon.browse(SERVICE).map_err(io::Error::other)?;
-            for event in events.try_iter() {
-                state.observe(event, local);
+            let next = mdns.daemon.browse(SERVICE).map_err(io::Error::other)?;
+            for event in mdns.events.try_iter() {
+                state.observe(event, &discovery.network.local);
             }
-            events = next;
-            last_query = Instant::now();
-            if let Some(emit) = callback.as_deref_mut() {
-                state.notify_if_changed(&mut previous, emit)?;
-            }
+            mdns.events = next;
+            discovery.schedule.queried(now);
             continue;
         }
-        match events.recv_timeout(remaining.min(wait)) {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        match mdns.events.recv_timeout(remaining.min(wait).min(TICK)) {
             Ok(ServiceEvent::SearchStopped(_)) | Err(RecvTimeoutError::Disconnected) => {
                 return Err(io::Error::other("mDNS 发现服务提前停止"));
             }
-            Ok(event) => {
-                state.observe(event, local);
-                if let Some(emit) = callback.as_deref_mut() {
-                    state.notify_if_changed(&mut previous, emit)?;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => continue,
+            Ok(event) => state.observe(event, &discovery.network.local),
+            Err(RecvTimeoutError::Timeout) => (),
         }
     }
-    Ok(state)
+    Ok(())
 }

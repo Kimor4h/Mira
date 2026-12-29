@@ -90,6 +90,9 @@ fn empty_json_results_are_machine_readable() {
             assert_eq!(json, serde_json::json!([]));
         } else {
             assert_eq!(json["interfaces"], 0);
+            assert_eq!(json["ble_available"], false);
+            assert_eq!(json["ble_observed"], 0);
+            assert_eq!(json["ble_endpoints"], 0);
             assert_eq!(json["devices"], serde_json::json!([]));
         }
     }

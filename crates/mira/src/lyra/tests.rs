@@ -608,6 +608,7 @@ fn exercise_handshake(case: Handshake) {
     let report = exchange_with_checks(
         &creds,
         crate::discovery::Endpoint {
+            media: crate::discovery::Medium::Mdns.into(),
             name: None,
             addr,
             kind: crate::discovery::PeerKind(1),
@@ -697,6 +698,7 @@ fn spawn_peer_for_idle_test(
         )
     });
     let endpoint = crate::discovery::Endpoint {
+        media: crate::discovery::Medium::Mdns.into(),
         name: None,
         addr,
         kind: crate::discovery::PeerKind(1),

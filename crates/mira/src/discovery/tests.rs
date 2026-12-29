@@ -186,7 +186,7 @@ fn distinct_services_merge_and_withdraw_by_instance() {
         ServiceEvent::ServiceRemoved(SERVICE.into(), key.to_uppercase()),
         &local,
     );
-    assert_eq!(state.0.len(), 2);
+    assert_eq!(state.mdns.len(), 2);
     let report = state.snapshot(1);
     assert_eq!(report.unresolved, 0);
     assert_eq!(
@@ -213,6 +213,14 @@ fn diagnostics_preserve_different_reasons_for_empty_results() {
     assert!(report.devices.is_empty());
     assert!(report.hint().contains("格式"));
     assert!(Report::default().hint().contains("非回环"));
+    let legacy_ble = Report {
+        interfaces: 1,
+        mdns_ipv4: 1,
+        ble_available: true,
+        ble_extended: Some(false),
+        ..Report::default()
+    };
+    assert!(legacy_ble.hint().contains("BLE 5.0 扩展广播"));
 }
 
 #[test]
@@ -332,12 +340,184 @@ fn connect_selects_only_unique_named_private_phones() {
     assert_eq!(state.candidates().len(), 2);
     state.observe(resolved("duplicate", "192.168.1.3", &phone()), &local);
     assert_eq!(state.candidates().len(), 2);
-    for observation in state.0.values_mut() {
+    for observation in state.mdns.values_mut() {
         if let Observation::Remote(_, device, _) = observation {
             device.name = None;
         }
     }
     assert_eq!(state.candidates().len(), 2);
+}
+
+fn network(mask: &str) -> Network {
+    let local = "192.168.1.129".parse().unwrap();
+    Network {
+        local: HashSet::from([IpAddr::V4(local)]),
+        up: HashSet::from([(Some(1), "test".into(), IpAddr::V4(local))]),
+        subnets: HashSet::from([(local, mask.parse().unwrap())]),
+    }
+}
+
+fn beacon(addr: Option<&str>) -> advertisement::ble::Advertisement {
+    advertisement::ble::Advertisement {
+        id: *b"Orca",
+        kind: 1,
+        name: Some("nearby".into()),
+        account_hash: Some([1, 2]),
+        state_version: Some(8),
+        address: addr.map(|s| s.parse().unwrap()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn masks_and_actual_route_guard_ble_endpoints() {
+    let net = network("255.255.255.128");
+    let valid = "192.168.1.150:1234".parse().unwrap();
+    assert!(net.allows(valid, Some("192.168.1.129".parse().unwrap())));
+    assert!(!net.allows(valid, Some("192.168.1.2".parse().unwrap())));
+    assert!(!Network::default().allows(valid, None));
+    for mask in ["0.0.0.0", "255.0.255.0", "255.255.255.255"] {
+        assert!(!network(mask).allows(valid, None));
+    }
+    for addr in [
+        "192.168.1.129:42",
+        "192.168.1.128:42",
+        "192.168.1.255:42",
+        "192.168.1.8:42",
+        "192.168.1.150:0",
+        "10.0.0.1:42",
+        "8.8.8.8:42",
+        "127.0.0.1:42",
+        "224.0.0.1:42",
+        "255.255.255.255:42",
+    ] {
+        let mut state = BrowseState::default();
+        assert!(
+            state.observe_ble(beacon(Some(addr)), Instant::now(), &net),
+            "{addr}"
+        );
+        assert!(state.candidates().is_empty());
+        let report = state.snapshot(1);
+        assert_eq!((report.ble_observed, report.ble_endpoints), (1, 0));
+        assert!(report.devices.is_empty());
+    }
+}
+
+#[test]
+fn mdns_wins_even_over_ble_ipv4_and_withdrawal_is_per_source() {
+    let now = Instant::now();
+    let net = network("255.255.255.0");
+    let mut state = BrowseState::default();
+    let addr = "192.168.1.150:1234";
+    state.observe_ble(beacon(Some(addr)), now, &net);
+    state.observe(resolved("one", "fd00::1", &phone()), &net.local);
+    let peer = state.named_peer("Mi1").unwrap().unwrap();
+    assert_eq!(peer.media.0, 0x06);
+    assert!(peer.via_mdns() && peer.addr.is_ipv6());
+    assert_eq!(state.snapshot(1).devices.len(), 1);
+    state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("one.{SERVICE}")),
+        &net.local,
+    );
+    let peer = state.named_peer("nearby").unwrap().unwrap();
+    assert_eq!(peer.media.0, 0x02);
+    assert_eq!(peer.addr, addr.parse().unwrap());
+    state.observe(resolved("again", "192.168.1.8", &phone()), &net.local);
+    state.expire(now + Duration::from_secs(30));
+    assert_eq!(state.snapshot(1).ble_observed, 0);
+    assert_eq!(state.named_peer("Mi1").unwrap().unwrap().media.0, 0x04);
+}
+
+#[test]
+fn presence_is_bounded_redacted_and_cannot_mask_a_recovery() {
+    let mut state = BrowseState::default();
+    let net = network("255.255.255.0");
+    let now = Instant::now();
+    for i in 0u8..65 {
+        let mut ad = beacon(None);
+        ad.id = [i; 4];
+        assert_eq!(state.observe_ble(ad, now, &net), i < 64);
+    }
+    let report = state.snapshot(1);
+    assert_eq!(report.ble_observed, 64);
+    assert!(state.candidates().is_empty() && report.devices.is_empty());
+    assert!(report.hint().contains("BLE"));
+    let json = serde_json::to_string(&report).unwrap();
+    for sensitive in ["nearby", "account_hash", "state_version", "192.168."] {
+        assert!(!json.contains(sensitive));
+    }
+    let mut same = beacon(None);
+    same.id = [1; 4];
+    assert!(!state.observe_ble(same, now + Duration::from_secs(10), &net));
+    state.expire(now + Duration::from_secs(30));
+    assert_eq!(state.snapshot(1).ble_observed, 1);
+    state.expire(now + Duration::from_secs(40));
+    assert_eq!(state.snapshot(1).ble_observed, 0);
+}
+
+#[test]
+fn high_window_cooldown_and_network_change_are_independent() {
+    let start = Instant::now();
+    let at = |n| start + Duration::from_secs(n);
+    let mut scan = Discovery::new(network("255.255.255.0"), start);
+    for n in (0..20).step_by(2) {
+        scan.schedule.queried(at(n));
+        assert_eq!(scan.schedule.wait(at(n)), Duration::from_secs(2));
+    }
+    assert_eq!(scan.schedule.wait(at(20)), Duration::from_secs(4));
+    scan.schedule.queried(at(24));
+    assert_eq!(scan.schedule.wait(at(24)), Duration::from_secs(6));
+    assert!(scan.schedule.hint(at(27)));
+    assert!(scan.schedule.wait(at(27)).is_zero());
+    scan.schedule.queried(at(27));
+    assert_eq!(scan.schedule.wait(at(27)), Duration::from_secs(2));
+    assert!(!scan.schedule.hint(at(31)));
+    assert!(scan.schedule.hint(at(32)));
+    scan.state.observe(
+        resolved("one", "192.168.1.8", &phone()),
+        &scan.network.local,
+    );
+    scan.state
+        .observe_ble(beacon(Some("192.168.1.150:42")), at(50), &scan.network);
+    assert!(!scan.refresh(network("255.255.255.0"), at(53)));
+    assert_eq!(scan.state.candidates().len(), 1);
+    assert!(scan.refresh(network("255.255.255.128"), at(54)));
+    assert_eq!(scan.network_epoch, 1);
+    assert_eq!(scan.schedule.wait(at(54)), Duration::from_secs(2));
+    assert!(scan.state.candidates().is_empty());
+    assert_eq!(scan.state.snapshot(1).ble_observed, 0);
+    assert!(scan.refresh(Network::default(), at(55)));
+    assert_eq!(scan.network_epoch, 2);
+}
+
+#[test]
+fn withdrawal_makes_an_unchanged_beacon_a_hint_but_never_a_dial() {
+    let mut state = BrowseState::default();
+    let net = network("255.255.255.0");
+    let start = Instant::now();
+    state.observe(resolved("one", "192.168.1.8", &phone()), &net.local);
+    assert!(!state.observe_ble(beacon(None), start, &net));
+    state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("one.{SERVICE}")),
+        &net.local,
+    );
+    let later = start + Duration::from_secs(1);
+    assert!(state.observe_ble(beacon(None), later, &net));
+    assert!(!state.observe_ble(beacon(None), later, &net));
+    assert!(!state.observe_ble(beacon(Some("192.168.1.20:42")), start, &net));
+    assert!(state.candidates().is_empty());
+}
+
+#[test]
+fn named_selection_checks_ambiguity_across_sources() {
+    let mut state = BrowseState::default();
+    let net = network("255.255.255.0");
+    state.observe(resolved("one", "192.168.1.8", &phone()), &net.local);
+    let mut ad = beacon(Some("192.168.1.20:42"));
+    ad.id = [7; 4];
+    ad.name = Some("Mi1".into());
+    state.observe_ble(ad, Instant::now(), &net);
+    assert!(state.named_peer("Mi1").is_err());
 }
 
 // Opt-in: use a private UDP port and only loopback. No phone or credentials required.
@@ -353,20 +533,19 @@ fn loopback_discovery() {
     daemon
         .register(service("MiraTest", "127.0.0.1", &phone()))
         .unwrap();
+    let mut discovery = Discovery::new(Network::current().unwrap(), Instant::now());
+    // Keep this test confined to the private loopback daemon.
     let result = browse(
-        &daemon,
-        &HashSet::new(),
+        &mut Mdns::start(daemon).unwrap(),
+        &mut discovery,
+        None,
         Duration::from_secs(3),
         None,
         None,
         &|| false,
     );
-    daemon
-        .shutdown()
-        .unwrap()
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap();
-    let report = result.unwrap().snapshot(1);
+    result.unwrap();
+    let report = discovery.state.snapshot(1);
     assert_eq!(report.local, 1, "{report:?}");
     assert!(report.devices.is_empty());
 }

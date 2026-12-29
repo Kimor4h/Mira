@@ -1,4 +1,5 @@
 //! Xiaomi Lyra DNS-SD TXT format.
+pub(crate) mod ble;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::num::NonZeroU16;
 
@@ -61,7 +62,7 @@ fn decode_name(value: &[u8]) -> Option<&str> {
     let name = std::str::from_utf8(value).ok()?;
     if name
         .chars()
-        .any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .any(|c| c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
     {
         return None;
     }

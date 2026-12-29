@@ -38,6 +38,10 @@ export interface DiscoveryReportDto {
   unresolved: number;
   mdns_ipv4: number;
   mdns_ipv6: number;
+  ble_available?: boolean;
+  ble_extended?: boolean | null;
+  ble_observed?: number;
+  ble_endpoints?: number;
   invalid: number;
   missing_endpoint: number;
   hint: string;

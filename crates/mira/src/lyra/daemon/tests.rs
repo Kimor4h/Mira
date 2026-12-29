@@ -2,6 +2,7 @@ use super::*;
 
 fn endpoint(address: &str) -> Endpoint {
     Endpoint {
+        media: crate::discovery::Medium::Mdns.into(),
         name: Some("test".into()),
         addr: address.parse().unwrap(),
         kind: crate::discovery::PeerKind(1),

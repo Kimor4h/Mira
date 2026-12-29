@@ -604,6 +604,7 @@ fn exchange_with_checks(
     })?;
     socket.connect(addr)?;
     let check_recovery = |local| -> Result<()> {
+        endpoint.validate_route(local)?;
         if let Lifetime::Persistent {
             recovery: Some(lease),
             named_peer,

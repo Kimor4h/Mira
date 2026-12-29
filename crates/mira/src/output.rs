@@ -35,6 +35,18 @@ pub(super) fn display(mut out: impl Write, cli: &Cli, report: &Report) -> io::Re
             "已加入 mDNS 组播的接口数  IPv4 {}  |  IPv6 {}",
             report.mdns_ipv4, report.mdns_ipv6
         )?;
+        let ble_state = if !report.ble_available {
+            "不可用"
+        } else if report.ble_extended == Some(false) {
+            "可用（不支持 BLE 5.0 扩展广播）"
+        } else {
+            "可用"
+        };
+        writeln!(
+            out,
+            "BLE 扫描 {ble_state}  |  观测设备 {}  |  同网端点 {}",
+            report.ble_observed, report.ble_endpoints
+        )?;
         writeln!(
             out,
             "广播格式异常 {}  |  缺少地址或端口 {}",

@@ -2,7 +2,7 @@
 #[cfg(test)]
 mod tests;
 use super::*;
-use crate::discovery::{Candidates, monitor};
+use crate::discovery::{Candidates, Signals, monitor};
 use p256::ecdsa::VerifyingKey;
 use std::sync::OnceLock;
 use std::{collections::BTreeMap, sync::mpsc};
@@ -15,6 +15,7 @@ struct Attempt {
     endpoint: Endpoint,
     connected: Option<Instant>,
     fallback: bool,
+    stale_network: bool,
 }
 
 struct Recent {
@@ -38,6 +39,14 @@ struct Pool {
 }
 
 impl Pool {
+    fn network_changed(&mut self) {
+        self.recent.clear();
+        self.cooldown.clear();
+        for attempt in self.active.values_mut() {
+            attempt.stale_network = true;
+        }
+    }
+
     fn connected(&self) -> usize {
         self.active
             .values()
@@ -78,6 +87,7 @@ impl Pool {
                 endpoint: endpoint.clone(),
                 connected: None,
                 fallback: false,
+                stale_network: false,
             },
         );
         true
@@ -108,8 +118,10 @@ impl Pool {
     ) {
         let attempt = self.active.get_mut(&id).unwrap();
         attempt.connected = Some(now);
-        // A successful fallback cannot mint another ticket without discovery.
+        // Only a fresh mDNS dial on the current network may mint a ticket.
         if !attempt.fallback
+            && !attempt.stale_network
+            && attempt.endpoint.via_mdns()
             && let Some(network) = network
             && self.recent.len() < MAX_SESSIONS
         {
@@ -232,7 +244,7 @@ pub(crate) fn probe(
     hold: Duration,
 ) -> io::Result<ConnectionReport> {
     probe_with(creds, search, hold, |stopped, update| {
-        monitor(search, stopped, update)
+        monitor(search, stopped, |peers, _| update(peers))
     })
 }
 
@@ -324,13 +336,15 @@ pub(super) fn run(
 
 type Tick<'a> = dyn FnMut(Candidates) -> io::Result<bool> + 'a;
 
+type MonitorTick<'a> = dyn FnMut(Candidates, Signals) -> io::Result<bool> + 'a;
+
 fn run_with(
     limits: &Limits<'_>,
     options: ClipboardOptions,
     emit: &mut impl FnMut(Event) -> io::Result<()>,
     mut cache: credentials::Cache,
     recorder: Option<&Recorder>,
-    mut observe: impl FnMut(Duration, &dyn Fn() -> bool, &mut Tick<'_>) -> io::Result<()>,
+    mut observe: impl FnMut(Duration, &dyn Fn() -> bool, &mut MonitorTick<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut expired = false;
     let mut slots = standby::Slots::default();
@@ -348,7 +362,17 @@ fn run_with(
         || limits.stop.load(Ordering::Relaxed) || remaining(limits.until, SEARCH).is_zero();
     emit(Event::Searching)?;
     thread::scope(|scope| {
-        let mut tick = |candidates: Candidates, browse: Browse| -> io::Result<bool> {
+        let mut tick = |candidates: Candidates,
+                        browse: Browse,
+                        signals: Signals|
+         -> io::Result<bool> {
+            if signals.ble_hint {
+                discovery.log(Kind::BleHint);
+            }
+            if signals.network_changed {
+                discovery.log(Kind::NetworkChange);
+                pool.network_changed();
+            }
             if let Some(recorder) = recorder
                 && matches!(browse, Browse::Observing { .. })
             {
@@ -432,8 +456,7 @@ fn run_with(
                         let _ = pin.set(peer);
                     }
                     let remote = addr.addr;
-                    let network = recovery
-                        .is_none()
+                    let network = (recovery.is_none() && addr.via_mdns())
                         .then(|| Network::for_peer(remote))
                         .flatten();
                     let lifetime = Lifetime::Persistent {
@@ -482,16 +505,22 @@ fn run_with(
                 let result = observe(
                     remaining(limits.until, Duration::from_secs(300)),
                     &stopped,
-                    &mut |candidates| match tick(
-                        candidates,
-                        Browse::Observing {
-                            first: *first_snapshot.get_or_insert_with(Instant::now),
-                        },
-                    ) {
-                        Ok(done) => Ok(done),
-                        Err(error) => {
-                            failure = Some(error);
-                            Ok(true)
+                    &mut |candidates, signals| {
+                        if signals.network_changed {
+                            first_snapshot = None;
+                        }
+                        match tick(
+                            candidates,
+                            Browse::Observing {
+                                first: *first_snapshot.get_or_insert_with(Instant::now),
+                            },
+                            signals,
+                        ) {
+                            Ok(done) => Ok(done),
+                            Err(error) => {
+                                failure = Some(error);
+                                Ok(true)
+                            }
                         }
                     },
                 );
@@ -514,7 +543,7 @@ fn run_with(
                     Browse::Gap
                 };
                 for _ in 0..5 {
-                    if stopped() || tick(Candidates::new(), gap)? {
+                    if stopped() || tick(Candidates::new(), gap, Signals::default())? {
                         break;
                     }
                     thread::sleep(Duration::from_millis(200));

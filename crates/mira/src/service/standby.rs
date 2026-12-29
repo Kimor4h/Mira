@@ -12,6 +12,8 @@ pub(crate) enum Kind {
     SyncDisabled,
     Candidate,
     CandidateAbsent,
+    BleHint,
+    NetworkChange,
     DiscoveryRestart,
     DiscoveryError,
     Searching,
@@ -210,6 +212,8 @@ fn only_fixed_categories_leave_the_session() {
     trace.log(Kind::KeepAliveProbe);
     trace.log(Kind::KeepAliveAck);
     trace.log(Kind::ClockJump);
+    trace.log(Kind::BleHint);
+    trace.log(Kind::NetworkChange);
     trace.finish(false, true, false);
     trace.finish(false, true, true);
     trace.finish(false, false, false);
@@ -241,6 +245,8 @@ fn only_fixed_categories_leave_the_session() {
             "KeepAliveProbe",
             "KeepAliveAck",
             "ClockJump",
+            "BleHint",
+            "NetworkChange",
             "Disconnected",
             "IdleTimeout",
             "HandshakeFailed",

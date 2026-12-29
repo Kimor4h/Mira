@@ -31,7 +31,7 @@ struct DoctorInputs<'a> {
 
 fn build_checks(input: &DoctorInputs<'_>) -> Vec<DoctorCheckItem> {
     let discovery = input.discovery;
-    let network = if discovery.interfaces == 0 {
+    let mut network = if discovery.interfaces == 0 {
         DoctorCheckItem {
             id: "network",
             title: "局域网接口与 mDNS 组播",
@@ -62,6 +62,20 @@ fn build_checks(input: &DoctorInputs<'_>) -> Vec<DoctorCheckItem> {
             ),
         }
     };
+
+    if discovery.ble_available {
+        network.summary.push_str(&format!(
+            " BLE 已观测 {} 台，其中 {} 台提供同网端点。",
+            discovery.ble_observed, discovery.ble_endpoints
+        ));
+        if discovery.ble_extended == Some(false) {
+            network
+                .summary
+                .push_str(" 当前蓝牙不支持 BLE 5.0 扩展广播，可能无法收到手机扩展 BLE 广播。");
+        }
+    } else {
+        network.summary.push_str(" BLE 扫描不可用，继续使用 mDNS。");
+    }
 
     let account = match &input.account {
         AccountCheckInput::Error(error) => DoctorCheckItem {
@@ -270,6 +284,10 @@ mod tests {
             unresolved: 0,
             mdns_ipv4: 2,
             mdns_ipv6: 1,
+            ble_available: true,
+            ble_extended: Some(true),
+            ble_observed: 3,
+            ble_endpoints: 1,
             invalid: 0,
             missing_endpoint: 0,
             hint: String::new(),
@@ -294,6 +312,28 @@ mod tests {
         });
         assert_eq!(checks.len(), 5);
         assert_eq!(checks[0].status, "ok");
+        assert!(
+            checks[0]
+                .summary
+                .contains("BLE 已观测 3 台，其中 1 台提供同网端点")
+        );
+        assert!(!checks[0].summary.contains("不支持 BLE 5.0 扩展广播"));
+        let mut legacy_ble = sample_discovery();
+        legacy_ble.ble_extended = Some(false);
+        let legacy_checks = build_checks(&DoctorInputs {
+            discovery: &legacy_ble,
+            account: AccountCheckInput::Status {
+                session_saved: true,
+                device_ready: true,
+            },
+            daemon_exe_found: true,
+            daemon_phase: Some(Phase::Connected),
+            connected_devices: 1,
+            config_ok: true,
+            config_clipboard: false,
+            sharing_authorized: Ok(false),
+        });
+        assert!(legacy_checks[0].summary.contains("不支持 BLE 5.0 扩展广播"));
         assert_eq!(checks[1].status, "ok");
         assert_eq!(checks[2].status, "ok");
         assert_eq!(checks[3].status, "ok");
@@ -302,7 +342,8 @@ mod tests {
 
     #[test]
     fn doctor_checks_report_keyring_errors_and_localized_daemon_phases() {
-        let discovery = sample_discovery();
+        let mut discovery = sample_discovery();
+        discovery.ble_available = false;
         let checks = build_checks(&DoctorInputs {
             discovery: &discovery,
             account: AccountCheckInput::Error("凭据库未解锁".into()),
@@ -313,6 +354,8 @@ mod tests {
             config_clipboard: true,
             sharing_authorized: Err("凭据库未解锁".into()),
         });
+        assert_eq!(checks[0].status, "ok");
+        assert!(checks[0].summary.contains("继续使用 mDNS"));
         assert_eq!(checks[1].status, "error");
         assert!(checks[1].summary.contains("凭据库未解锁"));
         assert_eq!(checks[3].status, "warn");
