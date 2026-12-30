@@ -767,6 +767,101 @@ fn unresponsive_peer_still_times_out_within_idle_bound() {
 }
 
 #[test]
+fn cancelled_handshakes_send_zero_initial_packets() {
+    let (ca, der) = test_ca();
+    let signer = SigningKey::from_slice(&[3; 32]).unwrap();
+    let creds = Credentials {
+        uid: "1234567".into(),
+        did: [1, 2, 3, 4],
+        leaf: test_leaf(&ca, "client", &signer),
+        signer,
+        anchor: Certificate::from_der(&der).unwrap(),
+    };
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let endpoint = crate::discovery::Endpoint {
+        media: crate::discovery::Medium::Mdns.into(),
+        name: None,
+        addr: receiver.local_addr().unwrap(),
+        kind: crate::discovery::PeerKind(1),
+    };
+    let mut buf = [0u8; 2048];
+
+    // 1. Pre-cancelled persistent handshake must not send initial auth packet.
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let _ = exchange(
+        &creds,
+        endpoint.clone(),
+        Lifetime::Persistent {
+            recovery: None,
+            named_peer: None,
+            trace: Default::default(),
+            stop: &stop,
+            until: Some(Instant::now() + Duration::from_secs(2)),
+            idle: Duration::from_secs(2),
+        },
+        None,
+        |_| Ok(()),
+    );
+    assert!(receiver.recv_from(&mut buf).is_err());
+
+    // 2. Pre-cancelled AutoProbe must not send initial auth packet.
+    let claimed = std::sync::atomic::AtomicBool::new(false);
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let _ = exchange(
+        &creds,
+        endpoint.clone(),
+        Lifetime::AutoProbe {
+            claimed: &claimed,
+            cancel: &cancel,
+            until: Instant::now() + Duration::from_secs(2),
+            hold: Duration::from_millis(100),
+        },
+        None,
+        |_| Ok(()),
+    );
+    assert!(receiver.recv_from(&mut buf).is_err());
+
+    // 3. AutoProbe with winner already claimed must not send initial auth packet.
+    let claimed = std::sync::atomic::AtomicBool::new(true);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let _ = exchange(
+        &creds,
+        endpoint.clone(),
+        Lifetime::AutoProbe {
+            claimed: &claimed,
+            cancel: &cancel,
+            until: Instant::now() + Duration::from_secs(2),
+            hold: Duration::from_millis(100),
+        },
+        None,
+        |_| Ok(()),
+    );
+    assert!(receiver.recv_from(&mut buf).is_err());
+
+    // 4. An active, uncancelled handshake still sends its initial auth packet normally.
+    let active_stop = std::sync::atomic::AtomicBool::new(false);
+    let _ = exchange(
+        &creds,
+        endpoint,
+        Lifetime::Persistent {
+            recovery: None,
+            named_peer: None,
+            trace: Default::default(),
+            stop: &active_stop,
+            until: Some(Instant::now() + Duration::from_millis(100)),
+            idle: Duration::from_secs(2),
+        },
+        None,
+        |_| Ok(()),
+    );
+    let (len, _) = receiver.recv_from(&mut buf).unwrap();
+    assert!(len > 0);
+}
+
+#[test]
 fn spoofed_keepalive_response_and_malformed_networking_do_not_refresh_liveness() {
     let (creds, endpoint, stop_tx, phone) =
         spawn_peer_for_idle_test(PeerMode::SpoofedKeepAliveAndNoise);

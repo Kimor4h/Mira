@@ -52,7 +52,7 @@ fn ble_and_pre_change_attempts_cannot_mint_recovery_leases() {
     assert_eq!(pool.recent.len(), 1);
     pool.network_changed();
     assert_eq!(pool.connected(), 2);
-    assert!(third.cancel.load(Ordering::Acquire));
+    assert!(third.state.is_stopped());
     assert!(!pool.authenticated(id(3), third.generation, *key.verifying_key(), network, now));
     assert!(pool.recent.is_empty());
 }
@@ -787,15 +787,15 @@ fn mdns_endpoint_supersedes_unauthenticated_ble_handshake() {
     let mdns_ep = phone("192.168.1.14:1234".parse().unwrap());
     let first = pool.schedule(Candidates::from([(id(1), ble_ep)]), start);
     assert_eq!(first.len(), 1);
-    assert!(!first[0].cancel.load(Ordering::Acquire));
+    assert!(!first[0].state.is_stopped());
 
     let second = pool.schedule(
         Candidates::from([(id(1), mdns_ep.clone())]),
         start + Duration::from_millis(200),
     );
     assert_eq!(second.len(), 1);
-    assert!(first[0].cancel.load(Ordering::Acquire));
-    assert!(!second[0].cancel.load(Ordering::Acquire));
+    assert!(first[0].state.is_stopped());
+    assert!(!second[0].state.is_stopped());
     assert!(second[0].generation > first[0].generation);
     assert_eq!(second[0].endpoint, mdns_ep);
 }
@@ -830,7 +830,7 @@ fn same_address_reannouncement_does_not_restart_handshake() {
         )
         .is_empty()
     );
-    assert!(!first[0].cancel.load(Ordering::Acquire));
+    assert!(!first[0].state.is_stopped());
 
     // Once replaced by mDNS on a new address, repeated mDNS announcements do not restart it.
     let mdns_addr: SocketAddr = "192.168.1.14:1234".parse().unwrap();
@@ -846,7 +846,7 @@ fn same_address_reannouncement_does_not_restart_handshake() {
         )
         .is_empty()
     );
-    assert!(!second[0].cancel.load(Ordering::Acquire));
+    assert!(!second[0].state.is_stopped());
 }
 
 #[test]
@@ -874,7 +874,7 @@ fn authenticated_session_stays_stable_when_new_mdns_endpoint_arrives() {
         )
         .is_empty()
     );
-    assert!(!launch.cancel.load(Ordering::Acquire));
+    assert!(!launch.state.is_stopped());
     assert_eq!(pool.active[&id(1)].generation, launch.generation);
     assert_eq!(pool.active[&id(1)].endpoint, ble_ep);
 }
@@ -891,7 +891,7 @@ fn stale_events_from_superseded_or_cancelled_attempt_do_not_pollute_pool() {
     let second = pool
         .admit(id(1), &mdns_ep, start + Duration::from_millis(200))
         .unwrap();
-    assert!(first.cancel.load(Ordering::Acquire));
+    assert!(first.state.is_stopped());
     // Late events from the superseded BLE thread are ignored completely.
     assert!(!pool.is_current(id(1), first.generation));
     assert!(!pool.is_connected(id(1), first.generation));
@@ -970,9 +970,9 @@ fn network_changed_frees_unauthenticated_handshake_slots() {
         .unwrap();
 
     pool.network_changed();
-    assert!(!connected.cancel.load(Ordering::Acquire));
-    assert!(ble_pending.cancel.load(Ordering::Acquire));
-    assert!(mdns_pending.cancel.load(Ordering::Acquire));
+    assert!(!connected.state.is_stopped());
+    assert!(ble_pending.state.is_stopped());
+    assert!(mdns_pending.state.is_stopped());
     assert_eq!(pool.connected(), 1);
     assert!(pool.recent.is_empty());
 
@@ -1057,7 +1057,7 @@ fn replacing_one_device_handshake_preserves_other_devices_and_limits() {
         )
         .is_none()
     );
-    assert!(!ble1.cancel.load(Ordering::Acquire));
+    assert!(!ble1.state.is_stopped());
 
     // Replacing id(1) with a fresh mDNS address succeeds even at MAX_HANDSHAKES without disturbing others.
     let upgraded = pool
@@ -1067,12 +1067,12 @@ fn replacing_one_device_handshake_preserves_other_devices_and_limits() {
             start + Duration::from_millis(200),
         )
         .unwrap();
-    assert!(ble1.cancel.load(Ordering::Acquire));
-    assert!(!upgraded.cancel.load(Ordering::Acquire));
-    assert!(!online.cancel.load(Ordering::Acquire));
-    assert!(!mdns2.cancel.load(Ordering::Acquire));
-    assert!(!ble3.cancel.load(Ordering::Acquire));
-    assert!(!mdns4.cancel.load(Ordering::Acquire));
+    assert!(ble1.state.is_stopped());
+    assert!(!upgraded.state.is_stopped());
+    assert!(!online.state.is_stopped());
+    assert!(!mdns2.state.is_stopped());
+    assert!(!ble3.state.is_stopped());
+    assert!(!mdns4.state.is_stopped());
     assert_eq!(pool.active.len(), 5);
     assert_eq!(pool.connected(), 1);
 }
@@ -1251,4 +1251,723 @@ fn run_with_network_change_cancels_silent_handshake_while_keeping_connected_peer
     assert_eq!(stage.get(), 3);
     assert!(!events.iter().any(|e| matches!(e, Event::Retry { .. })));
     assert_eq!(events.last(), Some(&Event::Stopped));
+}
+
+#[test]
+fn failed_ble_backoff_allows_immediate_dial_for_new_mdns_endpoint() {
+    let start = Instant::now();
+    let mut pool = Pool::default();
+    let ble_a = ble_phone("192.168.1.12:1234".parse().unwrap());
+    let ble_a2 = ble_phone("192.168.1.13:1234".parse().unwrap());
+    let mdns_a = phone("192.168.1.12:1234".parse().unwrap());
+    let mdns_b = phone("192.168.1.14:1234".parse().unwrap());
+    let mdns_c = phone("192.168.1.15:1234".parse().unwrap());
+
+    let first = pool.schedule(Candidates::from([(id(1), ble_a.clone())]), start);
+    assert_eq!(first.len(), 1);
+    assert!(
+        pool.finish(id(1), first[0].generation, false, start)
+            .is_some()
+    );
+
+    // Original BLE address, another BLE address, and mDNS with the same address remain blocked.
+    assert!(
+        pool.schedule(
+            Candidates::from([(id(1), ble_a.clone())]),
+            start + Duration::from_millis(50),
+        )
+        .is_empty()
+    );
+    assert!(
+        pool.schedule(
+            Candidates::from([(id(1), ble_a2)]),
+            start + Duration::from_millis(60),
+        )
+        .is_empty()
+    );
+    assert!(
+        pool.schedule(
+            Candidates::from([(id(1), mdns_a)]),
+            start + Duration::from_millis(70),
+        )
+        .is_empty()
+    );
+
+    // Different-address mDNS B gets one immediate dial opportunity during BLE backoff.
+    let second = pool.schedule(
+        Candidates::from([(id(1), mdns_b.clone())]),
+        start + Duration::from_millis(100),
+    );
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].endpoint, mdns_b);
+
+    // Repeated mDNS B while active does not re-dial.
+    assert!(
+        pool.schedule(
+            Candidates::from([(id(1), mdns_b.clone())]),
+            start + Duration::from_millis(150),
+        )
+        .is_empty()
+    );
+
+    // Once mDNS B fails, backoff applies normally to B, C, and A without bypass.
+    assert!(matches!(
+        pool.finish(
+            id(1),
+            second[0].generation,
+            false,
+            start + Duration::from_millis(200),
+        ),
+        Some(Event::Retry { delay_secs: 2, .. })
+    ));
+    for candidate in [&mdns_b, &mdns_c, &ble_a] {
+        assert!(
+            pool.schedule(
+                Candidates::from([(id(1), candidate.clone())]),
+                start + Duration::from_millis(500),
+            )
+            .is_empty()
+        );
+    }
+    // After the 2s backoff expires, mDNS B is schedulable again.
+    let after_backoff = pool.schedule(
+        Candidates::from([(id(1), mdns_b.clone())]),
+        start + Duration::from_millis(2200),
+    );
+    assert_eq!(after_backoff.len(), 1);
+
+    // Same-tick failure then immediate mDNS B discovery in a fresh pool.
+    let mut same_tick = Pool::default();
+    let ble_launch = same_tick.admit(id(2), &ble_a, start).unwrap();
+    assert!(
+        same_tick
+            .finish(id(2), ble_launch.generation, false, start)
+            .is_some()
+    );
+    let immediate = same_tick.schedule(Candidates::from([(id(2), mdns_b.clone())]), start);
+    assert_eq!(immediate.len(), 1);
+    assert_eq!(immediate[0].endpoint, mdns_b);
+
+    // Authenticated BLE disconnect does NOT bypass post-session cooldown for mDNS B.
+    let mut authed = Pool::default();
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let authed_ble = authed.admit(id(3), &ble_a, start).unwrap();
+    assert!(authed.authenticated(
+        id(3),
+        authed_ble.generation,
+        *key.verifying_key(),
+        None,
+        start
+    ));
+    assert!(
+        authed
+            .finish(
+                id(3),
+                authed_ble.generation,
+                false,
+                start + Duration::from_millis(10)
+            )
+            .is_some()
+    );
+    assert!(
+        authed
+            .schedule(
+                Candidates::from([(id(3), mdns_b)]),
+                start + Duration::from_millis(100),
+            )
+            .is_empty()
+    );
+}
+
+#[test]
+fn probe_and_run_with_bypass_failed_ble_backoff_for_new_mdns_endpoint() {
+    use std::cell::Cell;
+    let uid = "1234567";
+    let (ca, der) = test_ca();
+    let signer = SigningKey::from_slice(&[3; 32]).unwrap();
+    let verifying = *signer.verifying_key();
+    let make_creds = || Credentials {
+        uid: uid.into(),
+        did: [1, 2, 3, 4],
+        leaf: test_leaf(&ca, "client", &signer),
+        signer: signer.clone(),
+        anchor: Certificate::from_der(&der).unwrap(),
+    };
+    let spawn_live = || {
+        let key = SigningKey::from_slice(&[5; 32]).unwrap();
+        let did = URL_SAFE_NO_PAD.encode([5; 4]);
+        let cn = format!("lyra.{}.{did}.1", test_owner(&did, uid));
+        let leaf = test_leaf(&ca, &cn, &key);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle =
+            thread::spawn(move || run_fake_device(PeerKind(1), socket, key, leaf, verifying, rx));
+        (addr, tx, handle)
+    };
+
+    // 1. probe_with: BLE loopback endpoint fails route validation before auth (setting BLE backoff),
+    //    then mDNS endpoint on a different address connects immediately without waiting for backoff.
+    let failed_ble = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (live_addr, tx1, handle1) = spawn_live();
+    let ble_candidates = Candidates::from([(id(5), ble_phone(failed_ble.local_addr().unwrap()))]);
+    let mdns_candidates = Candidates::from([(id(5), phone(live_addr))]);
+    let mut probe_step = 0u8;
+    let start = Instant::now();
+    let report = probe_with(
+        &make_creds(),
+        Duration::from_secs(3),
+        Duration::from_millis(80),
+        |stopped, tick| {
+            while !stopped() {
+                let done = if probe_step == 0 {
+                    probe_step = 1;
+                    tick(ble_candidates.clone(), Signals::default())?
+                } else {
+                    tick(mdns_candidates.clone(), Signals::default())?
+                };
+                if done {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    drop(tx1);
+    handle1.join().unwrap().unwrap();
+    assert!(report.authenticated && report.logical_accepted);
+    assert!(start.elapsed() < Duration::from_millis(900));
+
+    // 2. run_with: same flow — BLE fails before auth (emits Retry), then mDNS B connects immediately.
+    let (live_addr2, tx2, handle2) = spawn_live();
+    let mdns_candidates2 = Candidates::from([(id(5), phone(live_addr2))]);
+    let saw_retry = Cell::new(false);
+    let saw_connected = Cell::new(false);
+    let stop = AtomicBool::new(false);
+    let limits = Limits {
+        target: ConnectionTarget::Auto,
+        until: Some(Instant::now() + Duration::from_secs(3)),
+        idle: Duration::from_secs(5),
+        stop: &stop,
+    };
+    let start_run = Instant::now();
+    run_with(
+        &limits,
+        false.into(),
+        &mut |event| {
+            match event {
+                Event::Retry {
+                    reason: Reason::Handshake,
+                    ..
+                } => saw_retry.set(true),
+                Event::Connected => {
+                    saw_connected.set(true);
+                    stop.store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            Ok(())
+        },
+        credentials::Cache::simulated(make_creds()),
+        None,
+        |_, stopped, tick| {
+            while !stopped() {
+                let current = if saw_retry.get() {
+                    mdns_candidates2.clone()
+                } else {
+                    ble_candidates.clone()
+                };
+                if tick(current, Signals::default())? {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    drop(tx2);
+    handle2.join().unwrap().unwrap();
+    assert!(saw_retry.get());
+    assert!(saw_connected.get());
+    assert!(start_run.elapsed() < Duration::from_millis(900));
+}
+
+#[test]
+fn network_change_after_authenticated_commit_preserves_session_without_lease() {
+    use std::sync::Barrier;
+    let start = Instant::now();
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let verifying = *key.verifying_key();
+    let network = Some(Network::simulated(1));
+
+    // 1. Worker commits auth and queues Update::Authenticated BEFORE scheduler runs network_changed().
+    let mut pool = Pool::default();
+    let launch1 = pool
+        .admit(id(1), &phone("192.168.1.11:1234".parse().unwrap()), start)
+        .unwrap();
+    let launch2 = pool
+        .admit(id(2), &phone("192.168.1.12:1234".parse().unwrap()), start)
+        .unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let (tx, rx) = mpsc::channel();
+    let worker_state = Arc::clone(&launch1.state);
+    let worker_barrier = Arc::clone(&barrier);
+    let worker = thread::spawn(move || {
+        assert!(worker_state.try_authenticate());
+        tx.send((
+            id(1),
+            launch1.generation,
+            Update::Authenticated(verifying, network, start + Duration::from_millis(50)),
+        ))
+        .unwrap();
+        worker_barrier.wait();
+    });
+    barrier.wait();
+    worker.join().unwrap();
+
+    // Scheduler invokes network_changed() BEFORE draining rx.
+    pool.network_changed();
+    assert!(!launch1.state.is_stopped());
+    assert!(launch2.state.is_stopped());
+    assert!(pool.is_current(id(1), launch1.generation));
+    assert!(!pool.is_current(id(2), launch2.generation));
+    assert!(pool.recent.is_empty());
+
+    // Now scheduler consumes Update::Authenticated: device 1 connects ONCE and mints NO recovery lease.
+    let (uid, generation, Update::Authenticated(peer, net, at)) = rx.recv().unwrap() else {
+        panic!("expected authenticated update");
+    };
+    assert!(pool.authenticated(uid, generation, peer, net, at));
+    assert!(!pool.authenticated(uid, generation, peer, net, at));
+    assert_eq!(pool.connected(), 1);
+    assert!(pool.recent.is_empty());
+
+    // Device 2 (unauthenticated during network_changed) is freed immediately for new network candidates.
+    assert!(!launch2.state.try_authenticate());
+    let resumed = pool.schedule(
+        Candidates::from([(id(2), phone("192.168.2.12:1234".parse().unwrap()))]),
+        start + Duration::from_millis(100),
+    );
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].id, id(2));
+
+    // 2. Reverse order: network_changed() runs BEFORE worker commits auth -> worker is cancelled cleanly.
+    let mut pool = Pool::default();
+    let launch = pool
+        .admit(id(3), &phone("192.168.1.13:1234".parse().unwrap()), start)
+        .unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let worker_state = Arc::clone(&launch.state);
+    let worker_barrier = Arc::clone(&barrier);
+    let worker = thread::spawn(move || {
+        worker_barrier.wait();
+        worker_state.try_authenticate()
+    });
+    pool.network_changed();
+    barrier.wait();
+    assert!(!worker.join().unwrap());
+    assert!(launch.state.is_stopped());
+    assert_eq!(pool.connected(), 0);
+}
+
+#[test]
+fn probe_claim_prevents_cancelled_attempt_from_stealing_winner() {
+    use std::sync::Barrier;
+    let start = Instant::now();
+
+    // 1. Replace completes BEFORE old BLE attempt commits winner -> only new mDNS gen can win.
+    let mut pool = Pool::default();
+    let claim = Arc::new(ProbeClaim::default());
+    let ble = pool
+        .admit(
+            id(1),
+            &ble_phone("192.168.1.12:1234".parse().unwrap()),
+            start,
+        )
+        .unwrap();
+    let before_replace = Arc::new(Barrier::new(2));
+    let after_replace = Arc::new(Barrier::new(2));
+    let old_claim = Arc::clone(&claim);
+    let old_state = Arc::clone(&ble.state);
+    let b1 = Arc::clone(&before_replace);
+    let b2 = Arc::clone(&after_replace);
+    let old_worker = thread::spawn(move || {
+        // Simulate old thread already observing cancel == false before replacement happens.
+        assert!(!old_state.is_stopped());
+        b1.wait();
+        b2.wait();
+        old_claim.try_claim(ble.generation, &old_state)
+    });
+    before_replace.wait();
+    let mdns = pool
+        .admit(
+            id(1),
+            &phone("192.168.1.14:1234".parse().unwrap()),
+            start + Duration::from_millis(100),
+        )
+        .unwrap();
+    after_replace.wait();
+    assert!(!old_worker.join().unwrap());
+    assert!(!claim.is_claimed());
+    assert_eq!(claim.winner(), None);
+    assert!(claim.try_claim(mdns.generation, &mdns.state));
+    assert!(claim.is_claimed());
+    assert_eq!(claim.winner(), Some(mdns.generation));
+
+    // 2. Old BLE attempt commits winner BEFORE scheduler tries to replace -> replacement is rejected and winner stays alive.
+    let mut pool = Pool::default();
+    let claim = Arc::new(ProbeClaim::default());
+    let ble = pool
+        .admit(
+            id(1),
+            &ble_phone("192.168.1.12:1234".parse().unwrap()),
+            start,
+        )
+        .unwrap();
+    let committed = Arc::new(Barrier::new(2));
+    let old_claim = Arc::clone(&claim);
+    let old_state = Arc::clone(&ble.state);
+    let c1 = Arc::clone(&committed);
+    let winner_worker = thread::spawn(move || {
+        let won = old_claim.try_claim(ble.generation, &old_state);
+        c1.wait();
+        won
+    });
+    committed.wait();
+    assert!(winner_worker.join().unwrap());
+    assert!(
+        pool.admit(
+            id(1),
+            &phone("192.168.1.14:1234".parse().unwrap()),
+            start + Duration::from_millis(100),
+        )
+        .is_none()
+    );
+    assert!(!ble.state.is_stopped());
+    assert_eq!(claim.winner(), Some(ble.generation));
+
+    // 3. Multiple devices racing concurrently -> strictly one winner.
+    let mut pool = Pool::default();
+    let claim = Arc::new(ProbeClaim::default());
+    let race = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (1u8..=4)
+        .map(|n| {
+            let launch = pool
+                .admit(
+                    id(n),
+                    &phone(SocketAddr::from(([192, 168, 1, 20 + n], 1234))),
+                    start,
+                )
+                .unwrap();
+            let c = Arc::clone(&claim);
+            let b = Arc::clone(&race);
+            thread::spawn(move || {
+                b.wait();
+                c.try_claim(launch.generation, &launch.state)
+            })
+        })
+        .collect();
+    let wins = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|&won| won)
+        .count();
+    assert_eq!(wins, 1);
+    assert!(claim.is_claimed());
+    assert!(claim.winner().is_some());
+}
+
+#[test]
+fn network_change_cancelling_last_handshake_restores_searching_event() {
+    let (ca, der) = test_ca();
+    let signer = SigningKey::from_slice(&[3; 32]).unwrap();
+    let make_creds = || Credentials {
+        uid: "1234567".into(),
+        did: [1, 2, 3, 4],
+        leaf: test_leaf(&ca, "client", &signer),
+        signer: signer.clone(),
+        anchor: Certificate::from_der(&der).unwrap(),
+    };
+    let silent1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let initial = Candidates::from([(id(5), phone(silent1.local_addr().unwrap()))]);
+    let immediate_new = Candidates::from([(id(6), phone(silent2.local_addr().unwrap()))]);
+
+    // 1. Unique handshake cancelled by network change + repeated empty snapshots -> restores Searching once.
+    let stop = AtomicBool::new(false);
+    let limits = Limits {
+        target: ConnectionTarget::Auto,
+        until: Some(Instant::now() + Duration::from_secs(3)),
+        idle: Duration::from_secs(5),
+        stop: &stop,
+    };
+    let mut events = Vec::new();
+    let mut step = 0u8;
+    run_with(
+        &limits,
+        false.into(),
+        &mut |event| {
+            events.push(event);
+            Ok(())
+        },
+        credentials::Cache::simulated(make_creds()),
+        None,
+        |_, stopped, tick| {
+            while !stopped() {
+                let done = match step {
+                    0 => {
+                        step = 1;
+                        tick(initial.clone(), Signals::default())?
+                    }
+                    1 => {
+                        step = 2;
+                        tick(
+                            Candidates::new(),
+                            Signals {
+                                network_changed: true,
+                                ble_hint: false,
+                            },
+                        )?
+                    }
+                    2 => {
+                        step = 3;
+                        tick(Candidates::new(), Signals::default())?
+                    }
+                    _ => {
+                        stop.store(true, Ordering::Relaxed);
+                        tick(Candidates::new(), Signals::default())?
+                    }
+                };
+                if done {
+                    break;
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        events,
+        [
+            Event::Searching,
+            Event::Connecting,
+            Event::Searching,
+            Event::Stopped,
+        ]
+    );
+
+    // 2. Network change with an immediate candidate on the new network stays Connecting without Searching flicker.
+    let stop = AtomicBool::new(false);
+    let limits = Limits {
+        target: ConnectionTarget::Auto,
+        until: Some(Instant::now() + Duration::from_secs(3)),
+        idle: Duration::from_secs(5),
+        stop: &stop,
+    };
+    let mut events = Vec::new();
+    let mut step = 0u8;
+    run_with(
+        &limits,
+        false.into(),
+        &mut |event| {
+            events.push(event);
+            Ok(())
+        },
+        credentials::Cache::simulated(make_creds()),
+        None,
+        |_, stopped, tick| {
+            while !stopped() {
+                let done = match step {
+                    0 => {
+                        step = 1;
+                        tick(initial.clone(), Signals::default())?
+                    }
+                    1 => {
+                        step = 2;
+                        tick(
+                            immediate_new.clone(),
+                            Signals {
+                                network_changed: true,
+                                ble_hint: false,
+                            },
+                        )?
+                    }
+                    _ => {
+                        stop.store(true, Ordering::Relaxed);
+                        tick(immediate_new.clone(), Signals::default())?
+                    }
+                };
+                if done {
+                    break;
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        events,
+        [Event::Searching, Event::Connecting, Event::Stopped]
+    );
+
+    // 3. Expired credentials keep PreparingCredentials across empty snapshots without flickering back to Searching.
+    let stop = AtomicBool::new(false);
+    let limits = Limits {
+        target: ConnectionTarget::Auto,
+        until: Some(Instant::now() + Duration::from_secs(3)),
+        idle: Duration::from_secs(5),
+        stop: &stop,
+    };
+    let mut events = Vec::new();
+    let mut step = 0u8;
+    run_with(
+        &limits,
+        false.into(),
+        &mut |event| {
+            events.push(event);
+            Ok(())
+        },
+        credentials::Cache::simulated_expired(make_creds()),
+        None,
+        |_, stopped, tick| {
+            while !stopped() {
+                let done = match step {
+                    0 => {
+                        step = 1;
+                        tick(Candidates::new(), Signals::default())?
+                    }
+                    1 => {
+                        step = 2;
+                        tick(
+                            Candidates::new(),
+                            Signals {
+                                network_changed: true,
+                                ble_hint: false,
+                            },
+                        )?
+                    }
+                    _ => {
+                        stop.store(true, Ordering::Relaxed);
+                        tick(Candidates::new(), Signals::default())?
+                    }
+                };
+                if done {
+                    break;
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        events,
+        [
+            Event::Searching,
+            Event::PreparingCredentials,
+            Event::Stopped
+        ]
+    );
+
+    // 4. With an online peer already connected, cancelling another handshake + empty snapshot stays Connected.
+    let uid = "1234567";
+    let verifying = *signer.verifying_key();
+    let key = SigningKey::from_slice(&[8; 32]).unwrap();
+    let did = URL_SAFE_NO_PAD.encode([8; 4]);
+    let cn = format!("lyra.{}.{did}.1", test_owner(&did, uid));
+    let leaf = test_leaf(&ca, &cn, &key);
+    let live = UdpSocket::bind("127.0.0.1:0").unwrap();
+    live.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let live_ep = Endpoint {
+        media: crate::discovery::Medium::Mdns.into(),
+        name: Some("online".into()),
+        addr: live.local_addr().unwrap(),
+        kind: PeerKind(1),
+    };
+    let (live_tx, live_rx) = mpsc::channel();
+    let live_handle =
+        thread::spawn(move || run_fake_device(PeerKind(1), live, key, leaf, verifying, live_rx));
+    let both = Candidates::from([
+        (id(8), live_ep),
+        (id(5), phone(silent1.local_addr().unwrap())),
+    ]);
+    let connected_flag = std::cell::Cell::new(false);
+    let stop = AtomicBool::new(false);
+    let limits = Limits {
+        target: ConnectionTarget::Auto,
+        until: Some(Instant::now() + Duration::from_secs(4)),
+        idle: Duration::from_secs(5),
+        stop: &stop,
+    };
+    let mut events = Vec::new();
+    let mut step = 0u8;
+    run_with(
+        &limits,
+        false.into(),
+        &mut |event| {
+            if matches!(event, Event::Connected) {
+                connected_flag.set(true);
+            }
+            events.push(event);
+            Ok(())
+        },
+        credentials::Cache::simulated(make_creds()),
+        None,
+        |_, stopped, tick| {
+            while !stopped() {
+                let done = if !connected_flag.get() {
+                    tick(both.clone(), Signals::default())?
+                } else {
+                    match step {
+                        0 => {
+                            step = 1;
+                            tick(
+                                Candidates::new(),
+                                Signals {
+                                    network_changed: true,
+                                    ble_hint: false,
+                                },
+                            )?
+                        }
+                        1 => {
+                            step = 2;
+                            tick(Candidates::new(), Signals::default())?
+                        }
+                        _ => {
+                            stop.store(true, Ordering::Relaxed);
+                            tick(Candidates::new(), Signals::default())?
+                        }
+                    }
+                };
+                if done {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    drop(live_tx);
+    live_handle.join().unwrap().unwrap();
+    let connected_pos = events
+        .iter()
+        .position(|e| matches!(e, Event::Connected))
+        .unwrap();
+    assert!(!events[connected_pos + 1..].iter().any(|e| matches!(
+        e,
+        Event::Searching | Event::Connecting | Event::Retry { .. }
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Connected))
+            .count(),
+        1
+    );
 }

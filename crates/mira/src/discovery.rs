@@ -128,7 +128,10 @@ enum Observation {
     Pending,
     Local,
     Invalid,
-    NoEndpoint,
+    NoEndpoint {
+        device: DeviceId,
+        name_hidden: bool,
+    },
     Remote {
         id: [u8; 4],
         device: Device,
@@ -159,11 +162,21 @@ fn classify(
     let Some(ad) = txt.and_then(advertisement::decode) else {
         return Observation::Invalid;
     };
+    let device = DeviceId {
+        device_type: ad.kind,
+        id: ad.id,
+    };
     let Some(port) = ad.port.filter(|_| remote) else {
-        return Observation::NoEndpoint;
+        return Observation::NoEndpoint {
+            device,
+            name_hidden: ad.name_hidden,
+        };
     };
     let Some(ip) = candidate else {
-        return Observation::NoEndpoint;
+        return Observation::NoEndpoint {
+            device,
+            name_hidden: ad.name_hidden,
+        };
     };
     Observation::Remote {
         id: ad.id,

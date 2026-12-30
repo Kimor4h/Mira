@@ -234,6 +234,27 @@ impl Lifetime<'_> {
         Ok(())
     }
 
+    fn stopped(&self, connected: bool, now: Instant) -> bool {
+        match self {
+            Self::Probe(_) => false,
+            Self::AutoProbe {
+                claimed,
+                cancel,
+                until,
+                ..
+            } => {
+                !connected
+                    && (now >= *until
+                        || claimed.load(std::sync::atomic::Ordering::Acquire)
+                        || cancel.load(std::sync::atomic::Ordering::Acquire))
+            }
+            Self::Persistent { stop, until, .. } => {
+                stop.load(std::sync::atomic::Ordering::Acquire)
+                    || until.is_some_and(|end| now >= end)
+            }
+        }
+    }
+
     fn limit(&self, deadline: Instant) -> Instant {
         match self {
             Self::Persistent {
@@ -597,6 +618,18 @@ fn exchange_with_checks(
         Lifetime::Persistent { trace, .. } => trace,
         _ => Default::default(),
     };
+    if lifetime.stopped(false, Instant::now()) {
+        if matches!(
+            lifetime,
+            Lifetime::Persistent {
+                recovery: Some(_),
+                ..
+            }
+        ) {
+            trace.log(Kind::RecoveryBlocked);
+        }
+        bail!("连接已取消");
+    }
     let crate::discovery::Endpoint { addr, kind, .. } = endpoint;
     let socket = UdpSocket::bind(if addr.is_ipv4() {
         "0.0.0.0:0"
@@ -651,6 +684,9 @@ fn exchange_with_checks(
     let nonce = u32::from_be_bytes(random()?);
     let auth = sync_auth(&creds.uid, &random()?, nonce, &hello);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    if lifetime.stopped(false, Instant::now()) {
+        bail!("连接已取消");
+    }
     transport.send(&wire::sync_request_with_auth(
         u32::from_be_bytes(creds.did),
         nonce,
@@ -671,18 +707,7 @@ fn exchange_with_checks(
     let mut last_poll = Instant::now();
     const POLL_INTERVAL: Duration = Duration::from_millis(250);
     while Instant::now() < deadline {
-        if let Lifetime::AutoProbe {
-            claimed, cancel, ..
-        } = lifetime
-            && !connected
-            && (claimed.load(std::sync::atomic::Ordering::Acquire)
-                || cancel.load(std::sync::atomic::Ordering::Acquire))
-        {
-            break;
-        }
-        if let Lifetime::Persistent { stop, .. } = lifetime
-            && stop.load(std::sync::atomic::Ordering::Acquire)
-        {
+        if lifetime.stopped(connected, Instant::now()) {
             break;
         }
         if connected && let Some(ka) = &mut keepalive {
@@ -904,18 +929,7 @@ fn exchange_with_checks(
             lifetime
                 .bind_named_peer(peer_key.as_ref().context("缺少设备身份证明")?)
                 .inspect_err(|_| trace.log(Kind::AuthFailed))?;
-            if match lifetime {
-                Lifetime::Persistent { stop, .. } => {
-                    stop.load(std::sync::atomic::Ordering::Acquire)
-                }
-                Lifetime::AutoProbe {
-                    claimed, cancel, ..
-                } => {
-                    claimed.load(std::sync::atomic::Ordering::Acquire)
-                        || cancel.load(std::sync::atomic::Ordering::Acquire)
-                }
-                Lifetime::Probe(_) => false,
-            } {
+            if lifetime.stopped(false, Instant::now()) {
                 break;
             }
             let channel = LogicalChannel::from_logical(logical)?;

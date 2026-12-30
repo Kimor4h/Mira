@@ -687,6 +687,164 @@ fn explicitly_hidden_name_never_leaks_across_media() {
     );
 }
 
+fn hidden_without_port(id: [u8; 4], label: &[u8]) -> Vec<u8> {
+    let mut record = 8u16.to_be_bytes().to_vec();
+    record.push(1);
+    record.extend(id);
+    record.extend([2, u8::try_from(label.len()).unwrap()]);
+    record.extend_from_slice(label);
+    record
+}
+
+#[test]
+fn mdns_hidden_name_persists_when_port_is_removed() {
+    let now = Instant::now();
+    let net = network("255.255.255.0");
+    // 1. Both arrival orders with portless hidden mDNS keep BLE name hidden while keeping BLE dialable.
+    for ble_first in [true, false] {
+        let mut state = BrowseState::default();
+        let mut watched = Vec::new();
+        let mut snapshots = Vec::new();
+        if ble_first {
+            state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+        }
+        state.observe(
+            resolved(
+                "one",
+                "192.168.1.8",
+                &hidden_without_port(*b"Orca", b"visible"),
+            ),
+            &net.local,
+        );
+        if !ble_first {
+            state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+        }
+        state
+            .notify_if_changed(&mut watched, &mut |devices| {
+                snapshots.push(devices.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        let peer = state.candidates().into_values().next().unwrap();
+        assert_eq!(peer.addr, "192.168.1.150:1234".parse().unwrap());
+        assert_eq!(peer.name, None);
+        assert!(state.named_peer("nearby").unwrap().is_none());
+        let report = state.snapshot(1);
+        assert_eq!(report.missing_endpoint, 1);
+        assert_eq!(
+            report.devices,
+            [Device {
+                name: None,
+                device_type: 1
+            }]
+        );
+        assert_eq!(snapshots.last().unwrap(), &report.devices);
+    }
+
+    // 2. Same mDNS instance updates from hidden-with-port to hidden-without-port; then withdrawal restores BLE name.
+    let mut state = BrowseState::default();
+    let mut watched = Vec::new();
+    state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+    state.observe(
+        resolved(
+            "one",
+            "192.168.1.8",
+            &broadcast_for(8, *b"Orca", Some(b"visible")),
+        ),
+        &net.local,
+    );
+    assert_eq!(state.candidates().values().next().unwrap().name, None);
+    state
+        .notify_if_changed(&mut watched, &mut |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        watched,
+        [Device {
+            name: None,
+            device_type: 1
+        }]
+    );
+
+    state.observe(
+        resolved(
+            "one",
+            "192.168.1.8",
+            &hidden_without_port(*b"Orca", b"visible"),
+        ),
+        &net.local,
+    );
+    let peer = state.candidates().into_values().next().unwrap();
+    assert_eq!(peer.addr, "192.168.1.150:1234".parse().unwrap());
+    assert_eq!(peer.name, None);
+    assert!(state.named_peer("nearby").unwrap().is_none());
+    assert_eq!(state.snapshot(1).missing_endpoint, 1);
+    let mut changed_on_port_loss = false;
+    state
+        .notify_if_changed(&mut watched, &mut |_| {
+            changed_on_port_loss = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!changed_on_port_loss);
+
+    // Multiple mDNS instances: adding a second hidden portless instance keeps name hidden until ALL hidden instances withdraw.
+    state.observe(
+        resolved(
+            "two",
+            "192.168.1.9",
+            &hidden_without_port(*b"Orca", b"visible"),
+        ),
+        &net.local,
+    );
+    state.observe(resolved("three", "192.168.1.10", &phone()), &net.local);
+    assert_eq!(state.candidates().values().next().unwrap().name, None);
+    assert!(state.named_peer("Mi1").unwrap().is_none());
+    assert!(state.named_peer("nearby").unwrap().is_none());
+    state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("one.{SERVICE}")),
+        &net.local,
+    );
+    // "two" still carries the hidden flag.
+    assert_eq!(state.candidates().values().next().unwrap().name, None);
+    state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("two.{SERVICE}")),
+        &net.local,
+    );
+    // Last hidden instance withdrawn -> remaining public mDNS name ("Mi1") is restored.
+    assert_eq!(
+        state.named_peer("Mi1").unwrap().unwrap().name.as_deref(),
+        Some("Mi1")
+    );
+    // Withdrawing "three" as well falls back to BLE public name ("nearby"), and BLE TTL expiry removes it.
+    state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("three.{SERVICE}")),
+        &net.local,
+    );
+    assert_eq!(
+        state.named_peer("nearby").unwrap().unwrap().addr,
+        "192.168.1.150:1234".parse().unwrap()
+    );
+    state.expire(now + state::BLE_TTL);
+    assert!(state.candidates().is_empty());
+
+    // Network switch clears all hidden/BLE state cleanly.
+    let mut scan = Discovery::new(net, now);
+    scan.state
+        .observe_ble(beacon(Some("192.168.1.150:1234")), now, &scan.network);
+    scan.state.observe(
+        resolved(
+            "one",
+            "192.168.1.8",
+            &hidden_without_port(*b"Orca", b"visible"),
+        ),
+        &scan.network.local,
+    );
+    assert_eq!(scan.state.candidates().values().next().unwrap().name, None);
+    assert!(scan.refresh(network("255.255.255.128"), now + Duration::from_secs(1)));
+    assert!(scan.state.candidates().is_empty());
+    assert_eq!(scan.state.snapshot(1).missing_endpoint, 0);
+}
+
 #[test]
 fn ble_ttl_expiry_and_mdns_withdrawal_recompute_name_and_endpoint() {
     let start = Instant::now();

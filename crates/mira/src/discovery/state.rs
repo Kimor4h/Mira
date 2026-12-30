@@ -121,6 +121,28 @@ impl BrowseState {
         let mut candidates = Candidates::new();
         let mut mdns_hidden = HashSet::new();
         for observation in self.mdns.values() {
+            match observation {
+                Observation::Remote {
+                    id,
+                    device,
+                    name_hidden: true,
+                    ..
+                } => {
+                    mdns_hidden.insert(DeviceId {
+                        device_type: device.device_type,
+                        id: *id,
+                    });
+                }
+                Observation::NoEndpoint {
+                    device,
+                    name_hidden: true,
+                } => {
+                    mdns_hidden.insert(*device);
+                }
+                _ => {}
+            }
+        }
+        for observation in self.mdns.values() {
             if let Observation::Remote {
                 id,
                 device,
@@ -132,7 +154,7 @@ impl BrowseState {
                     device_type: device.device_type,
                     id: *id,
                 };
-                let visible_name = (!name_hidden)
+                let visible_name = (!name_hidden && !mdns_hidden.contains(&key))
                     .then_some(device.name.as_deref())
                     .flatten()
                     .map(str::trim)
@@ -147,16 +169,14 @@ impl BrowseState {
                 if addr.is_ipv4() {
                     peer.addr = *addr;
                 }
-                if *name_hidden {
-                    mdns_hidden.insert(key);
-                    peer.name = None;
-                } else if !mdns_hidden.contains(&key) && peer.name.is_none() {
+                if peer.name.is_none() {
                     peer.name = visible_name;
                 }
             }
         }
         for (id, sighting) in &self.ble {
-            let ble_name = (!sighting.ad.name_hidden)
+            let hidden = sighting.ad.name_hidden || mdns_hidden.contains(id);
+            let ble_name = (!hidden)
                 .then_some(sighting.ad.name.as_deref())
                 .flatten()
                 .map(str::trim)
@@ -164,7 +184,7 @@ impl BrowseState {
                 .map(str::to_owned);
             if let Some(peer) = candidates.get_mut(id) {
                 peer.media.insert(Medium::Ble);
-                if peer.name.is_none() && !mdns_hidden.contains(id) {
+                if peer.name.is_none() && !hidden {
                     peer.name = ble_name;
                 }
             } else if let Some(addr) = sighting.ad.address {
@@ -212,7 +232,7 @@ impl BrowseState {
                 Observation::Pending => result.unresolved += 1,
                 Observation::Local => result.local += 1,
                 Observation::Invalid => result.invalid += 1,
-                Observation::NoEndpoint => result.missing_endpoint += 1,
+                Observation::NoEndpoint { .. } => result.missing_endpoint += 1,
                 Observation::Remote { .. } => (),
             }
         }
