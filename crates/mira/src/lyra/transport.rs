@@ -119,7 +119,7 @@ impl Transport {
         self.sequence = end;
         self.flush()
     }
-    fn flush(&mut self) -> anyhow::Result<()> {
+    pub(super) fn flush(&mut self) -> anyhow::Result<()> {
         for (&number, part) in self.outbound.iter_mut() {
             if part.sent.is_some_and(|last| last.elapsed() < RETRY) {
                 continue;
@@ -175,14 +175,28 @@ impl Transport {
         Ok(self.ready.pop_front())
     }
 
+    #[cfg(test)]
     pub fn receive(&mut self, deadline: Instant) -> anyhow::Result<Option<Vec<u8>>> {
+        self.receive_with(deadline, |link| {
+            link.flush()?;
+            Ok(true)
+        })
+    }
+
+    pub(super) fn receive_with(
+        &mut self,
+        deadline: Instant,
+        mut flush: impl FnMut(&mut Self) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         let mut datagram = [0; u16::MAX as usize];
         while self.ready.is_empty() {
             let budget = deadline.saturating_duration_since(Instant::now());
             if budget.is_zero() {
                 break;
             }
-            self.flush()?;
+            if !flush(self)? {
+                return Ok(None);
+            }
             self.socket.set_read_timeout(Some(POLL.min(budget)))?;
             let size = match self.socket.recv(&mut datagram) {
                 Ok(size) => size,

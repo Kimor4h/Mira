@@ -840,8 +840,13 @@ fn mdns_hidden_name_persists_when_port_is_removed() {
         &scan.network.local,
     );
     assert_eq!(scan.state.candidates().values().next().unwrap().name, None);
+    assert!(scan.state.hidden_names().contains(&DeviceId {
+        device_type: 1,
+        id: *b"Orca",
+    }));
     assert!(scan.refresh(network("255.255.255.128"), now + Duration::from_secs(1)));
     assert!(scan.state.candidates().is_empty());
+    assert!(scan.state.hidden_names().is_empty());
     assert_eq!(scan.state.snapshot(1).missing_endpoint, 0);
 }
 

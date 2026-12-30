@@ -117,9 +117,8 @@ impl BrowseState {
         Ok(())
     }
 
-    pub(super) fn candidates(&self) -> Candidates {
-        let mut candidates = Candidates::new();
-        let mut mdns_hidden = HashSet::new();
+    fn mdns_hidden(&self) -> HashSet<DeviceId> {
+        let mut hidden = HashSet::new();
         for observation in self.mdns.values() {
             match observation {
                 Observation::Remote {
@@ -128,7 +127,7 @@ impl BrowseState {
                     name_hidden: true,
                     ..
                 } => {
-                    mdns_hidden.insert(DeviceId {
+                    hidden.insert(DeviceId {
                         device_type: device.device_type,
                         id: *id,
                     });
@@ -137,11 +136,52 @@ impl BrowseState {
                     device,
                     name_hidden: true,
                 } => {
-                    mdns_hidden.insert(*device);
+                    hidden.insert(*device);
                 }
                 _ => {}
             }
         }
+        hidden
+    }
+
+    pub(super) fn hidden_names(&self) -> BTreeSet<DeviceId> {
+        let mdns_hidden = self.mdns_hidden();
+        let mut mdns_public = HashSet::new();
+        for observation in self.mdns.values() {
+            if let Observation::Remote {
+                id,
+                device,
+                name_hidden: false,
+                ..
+            } = observation
+            {
+                let key = DeviceId {
+                    device_type: device.device_type,
+                    id: *id,
+                };
+                if !mdns_hidden.contains(&key)
+                    && device
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|name| !name.is_empty())
+                {
+                    mdns_public.insert(key);
+                }
+            }
+        }
+        let mut hidden: BTreeSet<DeviceId> = mdns_hidden.into_iter().collect();
+        for (id, sighting) in &self.ble {
+            if sighting.ad.name_hidden && !mdns_public.contains(id) {
+                hidden.insert(*id);
+            }
+        }
+        hidden
+    }
+
+    pub(super) fn candidates(&self) -> Candidates {
+        let mut candidates = Candidates::new();
+        let mdns_hidden = self.mdns_hidden();
         for observation in self.mdns.values() {
             if let Observation::Remote {
                 id,

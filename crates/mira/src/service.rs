@@ -391,6 +391,7 @@ where
                     until,
                     idle,
                     stop,
+                    gate: None,
                     recovery,
                     named_peer: Some(&named_peer),
                     trace,

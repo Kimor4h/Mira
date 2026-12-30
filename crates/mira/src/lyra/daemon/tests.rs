@@ -118,6 +118,7 @@ fn idle_clock_refreshes_without_extending_hard_deadline() {
         recovery: None,
         named_peer: None,
         stop: &AtomicBool::new(false),
+        gate: None,
         until: Some(end),
         idle: Duration::from_secs(10),
     };

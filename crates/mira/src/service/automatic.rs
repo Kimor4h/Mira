@@ -3,129 +3,34 @@
 mod tests;
 use super::*;
 use crate::discovery::{Candidates, Signals, monitor};
+use crate::lyra::{HandshakeGate, ProbeClaim};
 use p256::ecdsa::VerifyingKey;
 use std::net::SocketAddr;
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+use std::sync::{Arc, OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::mpsc,
 };
-use std::{collections::BTreeMap, sync::mpsc};
 
 use crate::discovery::DeviceId as Id;
 const MAX_HANDSHAKES: usize = 4;
 const MAX_SESSIONS: usize = 16;
 
-const HANDSHAKING: u8 = 0;
-const AUTHENTICATED: u8 = 1;
-const CANCELLED: u8 = 2;
-const STOPPED: u8 = 3;
-
-struct AttemptState {
-    phase: AtomicU8,
-    stop: AtomicBool,
-}
-
-impl AttemptState {
-    fn new() -> Self {
-        Self {
-            phase: AtomicU8::new(HANDSHAKING),
-            stop: AtomicBool::new(false),
-        }
-    }
-
-    fn try_authenticate(&self) -> bool {
-        self.phase
-            .compare_exchange(
-                HANDSHAKING,
-                AUTHENTICATED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn try_cancel_handshake(&self) -> bool {
-        if self
-            .phase
-            .compare_exchange(HANDSHAKING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.stop.store(true, Ordering::Release);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn stop(&self) {
-        self.phase.store(STOPPED, Ordering::Release);
-        self.stop.store(true, Ordering::Release);
-    }
-
-    fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
-    }
-}
-
-#[derive(Default)]
-struct ProbeClaim {
-    claimed: AtomicBool,
-    decision: Mutex<ProbeDecision>,
-}
-
-#[derive(Default)]
-struct ProbeDecision {
-    winner: Option<u64>,
-    aborted: bool,
-}
-
-impl ProbeClaim {
-    fn is_claimed(&self) -> bool {
-        self.claimed.load(Ordering::Acquire)
-    }
-
-    fn try_claim(&self, generation: u64, state: &AttemptState) -> bool {
-        let mut decision = self.decision.lock().unwrap_or_else(|e| e.into_inner());
-        if decision.winner.is_some() || decision.aborted {
-            return false;
-        }
-        if !state.try_authenticate() {
-            return false;
-        }
-        decision.winner = Some(generation);
-        self.claimed.store(true, Ordering::Release);
-        true
-    }
-
-    fn abort(&self) {
-        let mut decision = self.decision.lock().unwrap_or_else(|e| e.into_inner());
-        decision.aborted = true;
-        self.claimed.store(true, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    fn winner(&self) -> Option<u64> {
-        self.decision
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .winner
-    }
-}
-
 struct Attempt {
     generation: u64,
     endpoint: Endpoint,
+    display_name: Option<String>,
     connected: Option<Instant>,
     fallback: bool,
     stale_network: bool,
-    state: Arc<AttemptState>,
+    gate: Arc<HandshakeGate>,
 }
 
 struct Launch {
     id: Id,
     generation: u64,
     endpoint: Endpoint,
-    state: Arc<AttemptState>,
+    gate: Arc<HandshakeGate>,
 }
 
 struct Cooldown {
@@ -135,6 +40,7 @@ struct Cooldown {
     last_via_mdns: bool,
     last_authenticated: bool,
     mdns_upgraded: bool,
+    upgrade_since: Option<Instant>,
 }
 
 impl Cooldown {
@@ -149,10 +55,24 @@ impl Cooldown {
     fn blocks(&self, endpoint: &Endpoint, now: Instant) -> bool {
         now < self.until && !self.bypass_for_mdns(endpoint)
     }
+
+    fn ready_at(&mut self, endpoint: &Endpoint, now: Instant) -> Instant {
+        if self.bypass_for_mdns(endpoint) {
+            if now < self.until {
+                *self.upgrade_since.get_or_insert(now)
+            } else {
+                self.upgrade_since
+                    .map_or(self.until, |since| since.min(self.until))
+            }
+        } else {
+            self.until
+        }
+    }
 }
 
 struct Recent {
     endpoint: Endpoint,
+    display_name: Option<String>,
     peer: VerifyingKey,
     lease: Lease,
 }
@@ -181,12 +101,48 @@ struct Pool {
     cooldown: BTreeMap<Id, Cooldown>,
 }
 
+fn sync_name(
+    current: &mut Option<String>,
+    id: &Id,
+    candidates: &Candidates,
+    hidden_names: &BTreeSet<Id>,
+) -> bool {
+    let next = if hidden_names.contains(id) {
+        None
+    } else if let Some(endpoint) = candidates.get(id) {
+        endpoint.name.clone()
+    } else {
+        return false;
+    };
+    if *current != next {
+        *current = next;
+        true
+    } else {
+        false
+    }
+}
+
 impl Pool {
+    fn sync_display_names(&mut self, candidates: &Candidates, hidden_names: &BTreeSet<Id>) -> bool {
+        let mut connected_changed = false;
+        for (id, attempt) in &mut self.active {
+            if sync_name(&mut attempt.display_name, id, candidates, hidden_names)
+                && attempt.connected.is_some()
+            {
+                connected_changed = true;
+            }
+        }
+        for (id, hint) in &mut self.recent {
+            sync_name(&mut hint.display_name, id, candidates, hidden_names);
+        }
+        connected_changed
+    }
+
     fn network_changed(&mut self) {
         self.recent.clear();
         self.cooldown.clear();
         self.active.retain(|_, attempt| {
-            if attempt.connected.is_some() || !attempt.state.try_cancel_handshake() {
+            if attempt.connected.is_some() || !attempt.gate.try_cancel_handshake() {
                 attempt.stale_network = true;
                 true
             } else {
@@ -197,14 +153,14 @@ impl Pool {
 
     fn cancel_all(&self) {
         for attempt in self.active.values() {
-            attempt.state.stop();
+            attempt.gate.stop();
         }
     }
 
     fn cancel_attempt(&mut self, id: Id, generation: u64) {
         if self.is_current(id, generation)
             && let Some(attempt) = self.active.get(&id)
-            && attempt.state.try_cancel_handshake()
+            && attempt.gate.try_cancel_handshake()
         {
             self.active.remove(&id);
         }
@@ -236,7 +192,7 @@ impl Pool {
                 .values()
                 .filter(|a| a.connected.is_some())
                 .map(|a| crate::Device {
-                    name: a.endpoint.name.clone(),
+                    name: a.display_name.clone(),
                     device_type: a.endpoint.kind.0,
                 })
                 .collect(),
@@ -257,7 +213,7 @@ impl Pool {
                 && !existing.endpoint.via_mdns()
                 && endpoint.via_mdns()
                 && existing.endpoint.addr != addr;
-            if !supersede || !existing.state.try_cancel_handshake() {
+            if !supersede || !existing.gate.try_cancel_handshake() {
                 return None;
             }
             self.active.remove(&id);
@@ -280,27 +236,29 @@ impl Pool {
         }
         self.next_generation += 1;
         let generation = self.next_generation;
-        let state = Arc::new(AttemptState::new());
+        let gate = Arc::new(HandshakeGate::new());
         self.active.insert(
             id,
             Attempt {
                 generation,
+                display_name: endpoint.name.clone(),
                 endpoint: endpoint.clone(),
                 connected: None,
                 fallback: false,
                 stale_network: false,
-                state: Arc::clone(&state),
+                gate: Arc::clone(&gate),
             },
         );
         Some(Launch {
             id,
             generation,
             endpoint: endpoint.clone(),
-            state,
+            gate,
         })
     }
 
     fn schedule(&mut self, candidates: Candidates, now: Instant) -> Vec<Launch> {
+        self.sync_display_names(&candidates, &BTreeSet::new());
         self.cooldown.retain(|id, entry| {
             entry.until > now
                 || candidates.contains_key(id)
@@ -308,19 +266,20 @@ impl Pool {
                 || self.recent.contains_key(id)
         });
         // New arrivals precede retries. Among retries, serve the longest waiting first.
-        let mut candidates: Vec<_> = candidates.into_iter().collect();
-        candidates.sort_by_key(|(id, endpoint)| {
-            self.cooldown.get(id).map(|entry| {
-                if entry.bypass_for_mdns(endpoint) {
-                    now
-                } else {
-                    entry.until
-                }
+        let mut candidates: Vec<_> = candidates
+            .into_iter()
+            .map(|(id, endpoint)| {
+                let due = self
+                    .cooldown
+                    .get_mut(&id)
+                    .map(|entry| entry.ready_at(&endpoint, now));
+                (due, id, endpoint)
             })
-        });
+            .collect();
+        candidates.sort_by_key(|(due, id, _)| (*due, *id));
         candidates
             .into_iter()
-            .filter_map(|(id, addr)| self.admit(id, &addr, now))
+            .filter_map(|(_, id, addr)| self.admit(id, &addr, now))
             .collect()
     }
 
@@ -351,6 +310,7 @@ impl Pool {
                 id,
                 Recent {
                     endpoint: attempt.endpoint.clone(),
+                    display_name: attempt.display_name.clone(),
                     peer,
                     lease: Lease::new(network, now),
                 },
@@ -428,7 +388,9 @@ impl Pool {
             return None;
         }
         let launch = self.admit(id, &hint.endpoint, now)?;
-        self.active.get_mut(&id).unwrap().fallback = true;
+        let active = self.active.get_mut(&id).unwrap();
+        active.fallback = true;
+        active.display_name.clone_from(&hint.display_name);
         Some((launch, hint))
     }
 
@@ -444,6 +406,7 @@ impl Pool {
             last_via_mdns: attempt.endpoint.via_mdns(),
             last_authenticated: attempt.connected.is_some(),
             mdns_upgraded: false,
+            upgrade_since: None,
         });
         let delay = entry.backoff.next(
             attempt
@@ -455,6 +418,7 @@ impl Pool {
         entry.last_via_mdns = attempt.endpoint.via_mdns();
         entry.last_authenticated = attempt.connected.is_some();
         entry.mdns_upgraded = false;
+        entry.upgrade_since = None;
         let reason = if attempt.connected.is_none() {
             Fault::Handshake.warn();
             Reason::Handshake
@@ -516,22 +480,14 @@ fn probe_with(
                 let claim = &claim;
                 thread::Builder::new().spawn_scoped(scope, move || {
                     let lifetime = Lifetime::AutoProbe {
+                        claim,
+                        gate: &launch.gate,
+                        generation: launch.generation,
                         until,
                         hold,
-                        claimed: &claim.claimed,
-                        cancel: &launch.state.stop,
                     };
-                    let mut won = false;
-                    let result = exchange(creds, launch.endpoint, lifetime, None, |event| {
-                        if matches!(event, SessionEvent::Connected) {
-                            won = claim.try_claim(launch.generation, &launch.state);
-                            if !won {
-                                return Err(io::Error::other("已有设备完成认证或握手已取消"));
-                            }
-                        }
-                        Ok(())
-                    });
-                    if won {
+                    let result = exchange(creds, launch.endpoint, lifetime, None, |_| Ok(()));
+                    if claim.is_winner(launch.generation) {
                         let _ = winner.send(result.map_err(io::Error::other));
                     } else {
                         let _ = tx.send((launch.id, launch.generation));
@@ -656,6 +612,9 @@ fn run_with(
                 if signals.ble_hint {
                     discovery.log(Kind::BleHint);
                 }
+                if pool.sync_display_names(&candidates, &signals.hidden_names) {
+                    emit(pool.online())?;
+                }
                 drain_updates(&mut pool, &mut surface, emit)?;
                 if signals.network_changed {
                     discovery.log(Kind::NetworkChange);
@@ -725,7 +684,8 @@ fn run_with(
                             named_peer: Some(&pin),
                             until: limits.until,
                             idle: limits.idle,
-                            stop: &launch.state.stop,
+                            stop: launch.gate.stop_flag(),
+                            gate: Some(&launch.gate),
                         };
                         let result = exchange(
                             &creds,
@@ -733,11 +693,11 @@ fn run_with(
                             lifetime,
                             clipboard.as_mut(),
                             |event| {
+                                if launch.gate.is_stopped() {
+                                    return Err(io::Error::other("会话已停止"));
+                                }
+                                trace.event(&event);
                                 let update = if matches!(event, SessionEvent::Connected) {
-                                    if !launch.state.try_authenticate() {
-                                        return Err(io::Error::other("握手已取消"));
-                                    }
-                                    trace.event(&event);
                                     connected = true;
                                     let verified = pin
                                         .get()
@@ -748,10 +708,6 @@ fn run_with(
                                         Instant::now(),
                                     )
                                 } else {
-                                    if launch.state.is_stopped() {
-                                        return Err(io::Error::other("会话已停止"));
-                                    }
-                                    trace.event(&event);
                                     Update::Session(daemon_event(event))
                                 };
                                 tx.send((launch.id, launch.generation, update))
@@ -759,7 +715,7 @@ fn run_with(
                             },
                         );
                         trace.finish(
-                            launch.state.is_stopped() || stopped(),
+                            launch.gate.is_stopped() || stopped(),
                             connected,
                             result.is_ok(),
                         );

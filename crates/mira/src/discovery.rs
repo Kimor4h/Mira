@@ -13,7 +13,7 @@ mod tests;
 use mdns_sd::{DaemonStatus, RecvTimeoutError, ServiceDaemon, ServiceEvent};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io,
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
@@ -231,10 +231,11 @@ enum Target<'a> {
     All(&'a mut dyn FnMut(Candidates, Signals) -> io::Result<bool>),
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub(crate) struct Signals {
     pub network_changed: bool,
     pub ble_hint: bool,
+    pub hidden_names: BTreeSet<DeviceId>,
 }
 
 pub(crate) fn monitor(
@@ -411,6 +412,7 @@ fn browse(
                 Signals {
                     network_changed: discovery.network_epoch != reported_epoch,
                     ble_hint,
+                    hidden_names: state.hidden_names(),
                 },
             )?
         {

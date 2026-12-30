@@ -507,6 +507,7 @@ fn named_session_cannot_switch_authenticated_peer_on_reconnect() {
         recovery: None,
         named_peer: Some(&pin),
         stop: &std::sync::atomic::AtomicBool::new(false),
+        gate: None,
         idle: Duration::from_secs(10),
         until: None,
     };
@@ -599,6 +600,7 @@ fn exercise_handshake(case: Handshake) {
             recovery: Some(lease),
             trace: Default::default(),
             stop: &stop,
+            gate: None,
             until: Some(Instant::now() + Duration::from_secs(2)),
             idle: Duration::from_secs(2),
         }
@@ -719,6 +721,7 @@ fn silent_peer_answering_keepalive_stays_connected_past_idle_timeout() {
             named_peer: None,
             trace: Default::default(),
             stop: &stop,
+            gate: None,
             until: Some(start + Duration::from_millis(2200)),
             idle: Duration::from_millis(600),
         },
@@ -749,6 +752,7 @@ fn unresponsive_peer_still_times_out_within_idle_bound() {
             named_peer: None,
             trace: Default::default(),
             stop: &stop,
+            gate: None,
             until: Some(start + Duration::from_secs(3)),
             idle: Duration::from_millis(600),
         },
@@ -790,7 +794,8 @@ fn cancelled_handshakes_send_zero_initial_packets() {
     let mut buf = [0u8; 2048];
 
     // 1. Pre-cancelled persistent handshake must not send initial auth packet.
-    let stop = std::sync::atomic::AtomicBool::new(true);
+    let gate = HandshakeGate::new();
+    assert!(gate.try_cancel_handshake());
     let _ = exchange(
         &creds,
         endpoint.clone(),
@@ -798,7 +803,8 @@ fn cancelled_handshakes_send_zero_initial_packets() {
             recovery: None,
             named_peer: None,
             trace: Default::default(),
-            stop: &stop,
+            stop: gate.stop_flag(),
+            gate: Some(&gate),
             until: Some(Instant::now() + Duration::from_secs(2)),
             idle: Duration::from_secs(2),
         },
@@ -808,14 +814,16 @@ fn cancelled_handshakes_send_zero_initial_packets() {
     assert!(receiver.recv_from(&mut buf).is_err());
 
     // 2. Pre-cancelled AutoProbe must not send initial auth packet.
-    let claimed = std::sync::atomic::AtomicBool::new(false);
-    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let claim = ProbeClaim::default();
+    let probe_gate = HandshakeGate::new();
+    assert!(probe_gate.try_cancel_handshake());
     let _ = exchange(
         &creds,
         endpoint.clone(),
         Lifetime::AutoProbe {
-            claimed: &claimed,
-            cancel: &cancel,
+            claim: &claim,
+            gate: &probe_gate,
+            generation: 1,
             until: Instant::now() + Duration::from_secs(2),
             hold: Duration::from_millis(100),
         },
@@ -825,14 +833,16 @@ fn cancelled_handshakes_send_zero_initial_packets() {
     assert!(receiver.recv_from(&mut buf).is_err());
 
     // 3. AutoProbe with winner already claimed must not send initial auth packet.
-    let claimed = std::sync::atomic::AtomicBool::new(true);
-    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let winner_gate = HandshakeGate::new();
+    assert!(claim.try_claim(99, &winner_gate));
+    let other_gate = HandshakeGate::new();
     let _ = exchange(
         &creds,
         endpoint.clone(),
         Lifetime::AutoProbe {
-            claimed: &claimed,
-            cancel: &cancel,
+            claim: &claim,
+            gate: &other_gate,
+            generation: 2,
             until: Instant::now() + Duration::from_secs(2),
             hold: Duration::from_millis(100),
         },
@@ -842,7 +852,7 @@ fn cancelled_handshakes_send_zero_initial_packets() {
     assert!(receiver.recv_from(&mut buf).is_err());
 
     // 4. An active, uncancelled handshake still sends its initial auth packet normally.
-    let active_stop = std::sync::atomic::AtomicBool::new(false);
+    let active_gate = HandshakeGate::new();
     let _ = exchange(
         &creds,
         endpoint,
@@ -850,7 +860,8 @@ fn cancelled_handshakes_send_zero_initial_packets() {
             recovery: None,
             named_peer: None,
             trace: Default::default(),
-            stop: &active_stop,
+            stop: active_gate.stop_flag(),
+            gate: Some(&active_gate),
             until: Some(Instant::now() + Duration::from_millis(100)),
             idle: Duration::from_secs(2),
         },
@@ -859,6 +870,220 @@ fn cancelled_handshakes_send_zero_initial_packets() {
     );
     let (len, _) = receiver.recv_from(&mut buf).unwrap();
     assert!(len > 0);
+}
+
+#[test]
+fn synchronized_cancel_prevents_initial_packet_send_after_precheck() {
+    use std::sync::{Arc, Barrier};
+    let (ca, der) = test_ca();
+    let signer = SigningKey::from_slice(&[3; 32]).unwrap();
+    let make_creds = || Credentials {
+        uid: "1234567".into(),
+        did: [1, 2, 3, 4],
+        leaf: test_leaf(&ca, "client", &signer),
+        signer: signer.clone(),
+        anchor: Certificate::from_der(&der).unwrap(),
+    };
+    let make_receiver = || {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        let endpoint = crate::discovery::Endpoint {
+            media: crate::discovery::Medium::Mdns.into(),
+            name: None,
+            addr: sock.local_addr().unwrap(),
+            kind: crate::discovery::PeerKind(1),
+        };
+        (sock, endpoint)
+    };
+    let mut buf = [0u8; 2048];
+
+    // 0. Control: normal uncancelled exchange_with_hook delivers initial packet over loopback UDP.
+    let (ctrl_sock, ctrl_ep) = make_receiver();
+    let ctrl_gate = HandshakeGate::new();
+    let _ = exchange_with_hook(
+        &make_creds(),
+        ctrl_ep,
+        Lifetime::Persistent {
+            recovery: None,
+            named_peer: None,
+            trace: Default::default(),
+            stop: ctrl_gate.stop_flag(),
+            gate: Some(&ctrl_gate),
+            until: Some(Instant::now() + Duration::from_millis(80)),
+            idle: Duration::from_secs(2),
+        },
+        None,
+        |_| Ok(()),
+        |_| Ok(true),
+        |_| None,
+        || {},
+    );
+    let (ctrl_len, _) = ctrl_sock.recv_from(&mut buf).unwrap();
+    assert!(ctrl_len > 0);
+
+    // 1. Persistent: cancel commits AFTER pre-send stopped() check and BEFORE send_handshake -> 0 packets.
+    let (rx_sock, ep) = make_receiver();
+    let gate = Arc::new(HandshakeGate::new());
+    let before_cancel = Arc::new(Barrier::new(2));
+    let after_cancel = Arc::new(Barrier::new(2));
+    let worker_gate = Arc::clone(&gate);
+    let b1 = Arc::clone(&before_cancel);
+    let b2 = Arc::clone(&after_cancel);
+    let creds = make_creds();
+    let worker = thread::spawn(move || {
+        exchange_with_hook(
+            &creds,
+            ep,
+            Lifetime::Persistent {
+                recovery: None,
+                named_peer: None,
+                trace: Default::default(),
+                stop: worker_gate.stop_flag(),
+                gate: Some(&worker_gate),
+                until: Some(Instant::now() + Duration::from_secs(2)),
+                idle: Duration::from_secs(2),
+            },
+            None,
+            |_| Ok(()),
+            |_| Ok(true),
+            |_| None,
+            move || {
+                b1.wait();
+                b2.wait();
+            },
+        )
+    });
+    before_cancel.wait();
+    assert!(gate.try_cancel_handshake());
+    after_cancel.wait();
+    assert!(worker.join().unwrap().is_err());
+    assert!(
+        rx_sock.recv_from(&mut buf).is_err(),
+        "Persistent handshake sent packet after cancel committed"
+    );
+
+    // 2. AutoProbe: cancel commits AFTER pre-send stopped() check and BEFORE send_handshake -> 0 packets.
+    let (rx_sock, ep) = make_receiver();
+    let claim = Arc::new(ProbeClaim::default());
+    let gate = Arc::new(HandshakeGate::new());
+    let before_cancel = Arc::new(Barrier::new(2));
+    let after_cancel = Arc::new(Barrier::new(2));
+    let worker_claim = Arc::clone(&claim);
+    let worker_gate = Arc::clone(&gate);
+    let b1 = Arc::clone(&before_cancel);
+    let b2 = Arc::clone(&after_cancel);
+    let creds = make_creds();
+    let worker = thread::spawn(move || {
+        exchange_with_hook(
+            &creds,
+            ep,
+            Lifetime::AutoProbe {
+                claim: &worker_claim,
+                gate: &worker_gate,
+                generation: 1,
+                until: Instant::now() + Duration::from_secs(2),
+                hold: Duration::from_millis(100),
+            },
+            None,
+            |_| Ok(()),
+            |_| Ok(true),
+            |_| None,
+            move || {
+                b1.wait();
+                b2.wait();
+            },
+        )
+    });
+    before_cancel.wait();
+    assert!(gate.try_cancel_handshake());
+    after_cancel.wait();
+    assert!(worker.join().unwrap().is_err());
+    assert!(
+        rx_sock.recv_from(&mut buf).is_err(),
+        "AutoProbe handshake sent packet after cancel committed"
+    );
+
+    // 3. AutoProbe: another winner claims AFTER pre-send stopped() check and BEFORE send_handshake -> 0 packets.
+    let (rx_sock, ep) = make_receiver();
+    let claim = Arc::new(ProbeClaim::default());
+    let gate = Arc::new(HandshakeGate::new());
+    let other_gate = HandshakeGate::new();
+    let before_claim = Arc::new(Barrier::new(2));
+    let after_claim = Arc::new(Barrier::new(2));
+    let worker_claim = Arc::clone(&claim);
+    let worker_gate = Arc::clone(&gate);
+    let b1 = Arc::clone(&before_claim);
+    let b2 = Arc::clone(&after_claim);
+    let creds = make_creds();
+    let worker = thread::spawn(move || {
+        exchange_with_hook(
+            &creds,
+            ep,
+            Lifetime::AutoProbe {
+                claim: &worker_claim,
+                gate: &worker_gate,
+                generation: 2,
+                until: Instant::now() + Duration::from_secs(2),
+                hold: Duration::from_millis(100),
+            },
+            None,
+            |_| Ok(()),
+            |_| Ok(true),
+            |_| None,
+            move || {
+                b1.wait();
+                b2.wait();
+            },
+        )
+    });
+    before_claim.wait();
+    assert!(claim.try_claim(99, &other_gate));
+    after_claim.wait();
+    assert!(worker.join().unwrap().is_err());
+    assert!(
+        rx_sock.recv_from(&mut buf).is_err(),
+        "AutoProbe handshake sent packet after another winner claimed"
+    );
+
+    // 4. Send commits BEFORE cancel: initial packet arrives, then cancel cleanly aborts the handshake.
+    let (rx_sock, ep) = make_receiver();
+    rx_sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let gate = Arc::new(HandshakeGate::new());
+    let worker_gate = Arc::clone(&gate);
+    let creds = make_creds();
+    let worker = thread::spawn(move || {
+        exchange_with_hook(
+            &creds,
+            ep,
+            Lifetime::Persistent {
+                recovery: None,
+                named_peer: None,
+                trace: Default::default(),
+                stop: worker_gate.stop_flag(),
+                gate: Some(&worker_gate),
+                until: Some(Instant::now() + Duration::from_secs(5)),
+                idle: Duration::from_secs(5),
+            },
+            None,
+            |_| Ok(()),
+            |_| Ok(true),
+            |_| None,
+            || {},
+        )
+    });
+    let (len, _) = rx_sock.recv_from(&mut buf).unwrap();
+    assert!(len > 0);
+    assert!(gate.try_cancel_handshake());
+    assert!(worker.join().unwrap().is_err());
+    assert!(!gate.try_authenticate());
+    // No retransmit packet should be sent after cancel commits.
+    rx_sock
+        .set_read_timeout(Some(Duration::from_millis(350)))
+        .unwrap();
+    assert!(rx_sock.recv_from(&mut buf).is_err());
 }
 
 #[test]
@@ -875,6 +1100,7 @@ fn spoofed_keepalive_response_and_malformed_networking_do_not_refresh_liveness()
             named_peer: None,
             trace: Default::default(),
             stop: &stop,
+            gate: None,
             until: Some(start + Duration::from_millis(2500)),
             idle: Duration::from_millis(600),
         },
@@ -920,6 +1146,7 @@ fn local_clipboard_send_does_not_refresh_peer_liveness() {
             named_peer: None,
             trace: Default::default(),
             stop: &stop,
+            gate: None,
             until: Some(start + Duration::from_secs(3)),
             idle: Duration::from_millis(800),
         },
@@ -959,6 +1186,7 @@ fn non_heartbeat_physical_frame_with_field6_does_not_refresh_liveness() {
             named_peer: None,
             trace: Default::default(),
             stop: &stop,
+            gate: None,
             until: Some(start + Duration::from_millis(2500)),
             idle: Duration::from_millis(600),
         },
@@ -996,6 +1224,7 @@ fn ignored_encrypted_logical_frame_during_transfer_does_not_refresh_liveness() {
             named_peer: None,
             trace: Default::default(),
             stop: &stop,
+            gate: None,
             until: Some(start + Duration::from_millis(2500)),
             idle: Duration::from_millis(600),
         },
@@ -1034,6 +1263,7 @@ fn authenticated_main_logical_frame_refreshes_liveness() {
             named_peer: None,
             trace: Default::default(),
             stop: &stop,
+            gate: None,
             until: Some(start + Duration::from_millis(1800)),
             idle: Duration::from_millis(600),
         },
@@ -1108,6 +1338,7 @@ fn cleartext_mode0_clipboard_cannot_overwrite_or_cancel_transfer() {
             named_peer: None,
             trace: Default::default(),
             stop: &stop,
+            gate: None,
             until: Some(Instant::now() + Duration::from_millis(700)),
             idle: Duration::from_secs(2),
         },
@@ -1145,6 +1376,7 @@ fn spoofed_post_handshake_device_info_does_not_kill_session() {
             named_peer: None,
             trace: Default::default(),
             stop: &stop,
+            gate: None,
             until: Some(Instant::now() + Duration::from_millis(500)),
             idle: Duration::from_secs(2),
         },

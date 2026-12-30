@@ -200,12 +200,153 @@ pub struct ConnectionReport {
     pub heartbeats: u32,
 }
 
+const HANDSHAKING: u8 = 0;
+const AUTHENTICATED: u8 = 1;
+const CANCELLED: u8 = 2;
+const STOPPED: u8 = 3;
+
+pub(crate) struct HandshakeGate {
+    phase: std::sync::atomic::AtomicU8,
+    stop: std::sync::atomic::AtomicBool,
+    send_lock: std::sync::Mutex<()>,
+}
+
+impl Default for HandshakeGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HandshakeGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            phase: std::sync::atomic::AtomicU8::new(HANDSHAKING),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            send_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn stop_flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.stop
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn try_authenticate(&self) -> bool {
+        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.phase
+            .compare_exchange(
+                HANDSHAKING,
+                AUTHENTICATED,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn try_cancel_handshake(&self) -> bool {
+        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .phase
+            .compare_exchange(
+                HANDSHAKING,
+                CANCELLED,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.phase
+            .store(STOPPED, std::sync::atomic::Ordering::Release);
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn send_if_active<T>(
+        &self,
+        stopped: impl FnOnce() -> bool,
+        send: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.phase.load(std::sync::atomic::Ordering::Acquire) != HANDSHAKING || stopped() {
+            return None;
+        }
+        Some(send())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProbeClaim {
+    claimed: std::sync::atomic::AtomicBool,
+    decision: std::sync::Mutex<ProbeDecision>,
+}
+
+#[derive(Default)]
+struct ProbeDecision {
+    winner: Option<u64>,
+    aborted: bool,
+}
+
+impl ProbeClaim {
+    pub(crate) fn is_claimed(&self) -> bool {
+        self.claimed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn is_winner(&self, generation: u64) -> bool {
+        self.decision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .winner
+            == Some(generation)
+    }
+
+    pub(crate) fn try_claim(&self, generation: u64, gate: &HandshakeGate) -> bool {
+        let mut decision = self.decision.lock().unwrap_or_else(|e| e.into_inner());
+        if decision.winner.is_some() || decision.aborted {
+            return false;
+        }
+        if !gate.try_authenticate() {
+            return false;
+        }
+        decision.winner = Some(generation);
+        self.claimed
+            .store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    pub(crate) fn abort(&self) {
+        let mut decision = self.decision.lock().unwrap_or_else(|e| e.into_inner());
+        decision.aborted = true;
+        self.claimed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn winner(&self) -> Option<u64> {
+        self.decision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .winner
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Lifetime<'a> {
     Probe(Duration),
     AutoProbe {
-        claimed: &'a std::sync::atomic::AtomicBool,
-        cancel: &'a std::sync::atomic::AtomicBool,
+        claim: &'a ProbeClaim,
+        gate: &'a HandshakeGate,
+        generation: u64,
         until: Instant,
         hold: Duration,
     },
@@ -214,6 +355,7 @@ pub(crate) enum Lifetime<'a> {
         named_peer: Option<&'a std::sync::OnceLock<VerifyingKey>>,
         trace: crate::service::standby::Trace<'a>,
         stop: &'a std::sync::atomic::AtomicBool,
+        gate: Option<&'a HandshakeGate>,
         until: Option<Instant>,
         idle: Duration,
     },
@@ -238,20 +380,40 @@ impl Lifetime<'_> {
         match self {
             Self::Probe(_) => false,
             Self::AutoProbe {
-                claimed,
-                cancel,
-                until,
-                ..
-            } => {
-                !connected
-                    && (now >= *until
-                        || claimed.load(std::sync::atomic::Ordering::Acquire)
-                        || cancel.load(std::sync::atomic::Ordering::Acquire))
-            }
+                claim, gate, until, ..
+            } => !connected && (now >= *until || claim.is_claimed() || gate.is_stopped()),
             Self::Persistent { stop, until, .. } => {
                 stop.load(std::sync::atomic::Ordering::Acquire)
                     || until.is_some_and(|end| now >= end)
             }
+        }
+    }
+
+    fn send_handshake<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
+        match self {
+            Self::AutoProbe { gate, .. }
+            | Self::Persistent {
+                gate: Some(gate), ..
+            } => gate.send_if_active(|| self.stopped(false, Instant::now()), send),
+            Self::Probe(_) | Self::Persistent { gate: None, .. } => {
+                (!self.stopped(false, Instant::now())).then(send)
+            }
+        }
+    }
+
+    fn commit_connected(&self) -> bool {
+        match self {
+            Self::Probe(_) => true,
+            Self::AutoProbe {
+                claim,
+                gate,
+                generation,
+                ..
+            } => !self.stopped(false, Instant::now()) && claim.try_claim(*generation, gate),
+            Self::Persistent {
+                gate: Some(gate), ..
+            } => !self.stopped(false, Instant::now()) && gate.try_authenticate(),
+            Self::Persistent { gate: None, .. } => !self.stopped(false, Instant::now()),
         }
     }
 
@@ -608,10 +770,33 @@ fn exchange_with_checks(
     creds: &Credentials,
     endpoint: crate::discovery::Endpoint,
     lifetime: Lifetime,
+    clipboard: Option<&mut ClipboardSync>,
+    on_event: impl FnMut(SessionEvent) -> io::Result<()>,
+    authorized: impl Fn(Option<[u8; 32]>) -> io::Result<bool>,
+    network: impl Fn(std::net::SocketAddr) -> Option<crate::service::recovery::Network>,
+) -> Result<ConnectionReport> {
+    exchange_with_hook(
+        creds,
+        endpoint,
+        lifetime,
+        clipboard,
+        on_event,
+        authorized,
+        network,
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange_with_hook(
+    creds: &Credentials,
+    endpoint: crate::discovery::Endpoint,
+    lifetime: Lifetime,
     mut clipboard: Option<&mut ClipboardSync>,
     mut on_event: impl FnMut(SessionEvent) -> io::Result<()>,
     authorized: impl Fn(Option<[u8; 32]>) -> io::Result<bool>,
     network: impl Fn(std::net::SocketAddr) -> Option<crate::service::recovery::Network>,
+    mut before_initial_send: impl FnMut(),
 ) -> Result<ConnectionReport> {
     use crate::service::standby::Kind;
     let trace = match lifetime {
@@ -684,15 +869,16 @@ fn exchange_with_checks(
     let nonce = u32::from_be_bytes(random()?);
     let auth = sync_auth(&creds.uid, &random()?, nonce, &hello);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    let initial =
+        wire::sync_request_with_auth(u32::from_be_bytes(creds.did), nonce, now, Some(&auth));
     if lifetime.stopped(false, Instant::now()) {
         bail!("连接已取消");
     }
-    transport.send(&wire::sync_request_with_auth(
-        u32::from_be_bytes(creds.did),
-        nonce,
-        now,
-        Some(&auth),
-    ))?;
+    before_initial_send();
+    let Some(sent) = lifetime.send_handshake(|| transport.send(&initial)) else {
+        bail!("连接已取消");
+    };
+    sent?;
     let mut deadline = lifetime.limit(Instant::now() + HANDSHAKE_TIMEOUT);
     let mut identified = false;
     let mut peer_key = None;
@@ -774,8 +960,22 @@ fn exchange_with_checks(
             250
         };
         let wait_until = wait_until.min(Instant::now() + Duration::from_millis(tick_ms));
-        let Some(packet) = transport.receive(wait_until)? else {
-            if Instant::now() >= deadline {
+        let Some(packet) = transport.receive_with(wait_until, |link| {
+            if connected {
+                link.flush()?;
+                Ok(true)
+            } else {
+                match lifetime.send_handshake(|| link.flush()) {
+                    Some(result) => {
+                        result?;
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            }
+        })?
+        else {
+            if Instant::now() >= deadline || lifetime.stopped(connected, Instant::now()) {
                 break;
             }
             continue;
@@ -815,7 +1015,15 @@ fn exchange_with_checks(
         if packet[0] == 9 {
             if let Some(beat) = keepalive::parse_request(body) {
                 let physical = [integer(2, 5), message(7, beat)].concat();
-                transport.send(&frame(9, &message(2, &message(2, &physical)))?)?;
+                let reply_packet = frame(9, &message(2, &message(2, &physical)))?;
+                if connected {
+                    transport.send(&reply_packet)?;
+                } else {
+                    match lifetime.send_handshake(|| transport.send(&reply_packet)) {
+                        Some(result) => result?,
+                        None => break,
+                    }
+                }
                 if connected {
                     heartbeats = heartbeats.saturating_add(1);
                     trace.log(Kind::Heartbeat);
@@ -929,7 +1137,7 @@ fn exchange_with_checks(
             lifetime
                 .bind_named_peer(peer_key.as_ref().context("缺少设备身份证明")?)
                 .inspect_err(|_| trace.log(Kind::AuthFailed))?;
-            if lifetime.stopped(false, Instant::now()) {
+            if !lifetime.commit_connected() {
                 break;
             }
             let channel = LogicalChannel::from_logical(logical)?;
@@ -956,7 +1164,11 @@ fn exchange_with_checks(
             let (inner, proof, verified) = respond(creds, kind, &local, &client_random, notify)
                 .inspect_err(|_| trace.log(Kind::AuthFailed))?;
             peer_key = Some(verified);
-            transport.send(&reply(logical, &inner, None)?)?;
+            let reply_packet = reply(logical, &inner, None)?;
+            match lifetime.send_handshake(|| transport.send(&reply_packet)) {
+                Some(result) => result?,
+                None => break,
+            }
             pending = Some(proof);
         } else if let Ok(finish) = nested(logical, &[5, 7, 2, 6, 5, 1]) {
             let key = pending
@@ -964,7 +1176,11 @@ fn exchange_with_checks(
                 .context("缺少设备身份证明")?
                 .confirm(finish)
                 .inspect_err(|_| trace.log(Kind::AuthFailed))?;
-            transport.send(&reply(logical, &connection_request(), Some(&*key))?)?;
+            let request_packet = reply(logical, &connection_request(), Some(&*key))?;
+            match lifetime.send_handshake(|| transport.send(&request_packet)) {
+                Some(result) => result?,
+                None => break,
+            }
             session = Some(key);
         }
     }
