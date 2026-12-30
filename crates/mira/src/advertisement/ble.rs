@@ -54,6 +54,7 @@ pub(crate) struct Advertisement {
     pub kind: u8,
     pub id: [u8; 4],
     pub screen_on: bool,
+    pub name_hidden: bool,
     pub account_hash: Option<[u8; 2]>,
     pub group_id: Option<u16>,
     pub no_group_id: Option<[u8; 3]>,
@@ -87,10 +88,12 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
 fn parse(bytes: &mut [u8], checksum: u8) -> Option<Advertisement> {
     let [hi, lo, kind, a, b, c, d] = *bytes.first_chunk::<7>()?;
     let flags = u16::from_be_bytes([hi, lo]);
+    let name_hidden = flags & 8 != 0;
     let mut ad = Advertisement {
         kind,
         id: [a, b, c, d],
         screen_on: flags & 0x40 != 0,
+        name_hidden,
         ..Default::default()
     };
     if !normalize(bytes, flags) {

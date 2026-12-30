@@ -8,6 +8,7 @@ pub(crate) struct Advertisement {
     pub id: [u8; 4],
     pub kind: u8,
     pub name: Option<String>,
+    pub name_hidden: bool,
     pub port: Option<NonZeroU16>,
 }
 
@@ -22,6 +23,7 @@ pub(crate) fn decode(txt: &[u8]) -> Option<Advertisement> {
 fn parse(data: &[u8]) -> Option<Advertisement> {
     let (header, payload) = data.split_first_chunk::<7>()?;
     let flags = header[1]; // All defined options occupy the low byte.
+    let name_hidden = flags & 8 != 0;
     let prefix = 2 * (flags & 3).count_ones() as usize + if flags & 4 != 0 { 3 } else { 0 };
     let mut fields = payload.get(prefix..)?;
     let mut label = None;
@@ -32,7 +34,7 @@ fn parse(data: &[u8]) -> Option<Advertisement> {
         fields = remaining;
         match (tag, value) {
             (0, _) => validate_presence_fields(value)?,
-            (2, _) if flags & 8 == 0 => label = Some(decode_name(value)?),
+            (2, _) if !name_hidden => label = Some(decode_name(value)?),
             (10, [mask, high, low, ..]) if mask & 1 == 1 => {
                 port = u16::from_be_bytes([*high, *low])
             }
@@ -43,6 +45,7 @@ fn parse(data: &[u8]) -> Option<Advertisement> {
         kind: header[2],
         id: header[3..].try_into().ok()?,
         name: label.filter(|name| !name.is_empty()).map(str::to_owned),
+        name_hidden,
         port: NonZeroU16::new(port),
     })
 }

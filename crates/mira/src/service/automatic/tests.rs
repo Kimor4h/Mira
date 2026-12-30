@@ -30,22 +30,30 @@ fn ble_and_pre_change_attempts_cannot_mint_recovery_leases() {
     let mut pool = Pool::default();
     let mut endpoint = phone("192.168.1.20:1234".parse().unwrap());
     endpoint.media = crate::discovery::Medium::Ble.into();
-    assert!(pool.admit(id(1), &endpoint, now));
+    let ble = pool.admit(id(1), &endpoint, now).unwrap();
     assert_eq!(pool.connected(), 0);
-    pool.authenticated(id(1), *key.verifying_key(), network, now);
+    assert!(pool.authenticated(id(1), ble.generation, *key.verifying_key(), network, now));
     assert!(pool.recent.is_empty());
-    for i in [2, 3] {
-        assert!(pool.admit(
-            id(i),
-            &phone(SocketAddr::from(([192, 168, 1, i], 1234))),
-            now
-        ));
-    }
-    pool.authenticated(id(2), *key.verifying_key(), network, now);
+    let second = pool
+        .admit(
+            id(2),
+            &phone(SocketAddr::from(([192, 168, 1, 2], 1234))),
+            now,
+        )
+        .unwrap();
+    let third = pool
+        .admit(
+            id(3),
+            &phone(SocketAddr::from(([192, 168, 1, 3], 1234))),
+            now,
+        )
+        .unwrap();
+    assert!(pool.authenticated(id(2), second.generation, *key.verifying_key(), network, now));
     assert_eq!(pool.recent.len(), 1);
     pool.network_changed();
     assert_eq!(pool.connected(), 2);
-    pool.authenticated(id(3), *key.verifying_key(), network, now);
+    assert!(third.cancel.load(Ordering::Acquire));
+    assert!(!pool.authenticated(id(3), third.generation, *key.verifying_key(), network, now));
     assert!(pool.recent.is_empty());
 }
 
@@ -55,18 +63,21 @@ fn reconnect_is_independent_and_deduplicated() {
     let now = Instant::now();
     let first = phone("127.0.0.1:1000".parse().unwrap());
     let second = phone("127.0.0.1:1001".parse().unwrap());
-    assert!(pool.admit(id(1), &first, now));
-    assert!(!pool.admit(id(2), &first, now));
-    assert!(!pool.admit(id(1), &second, now));
-    assert!(pool.admit(id(2), &second, now));
+    let one = pool.admit(id(1), &first, now).unwrap();
+    assert!(pool.admit(id(2), &first, now).is_none());
+    assert!(pool.admit(id(1), &second, now).is_none());
+    assert!(pool.admit(id(2), &second, now).is_some());
     for session in pool.active.values_mut() {
         session.connected = Some(now);
     }
     assert_eq!(pool.connected(), 2);
-    pool.finish(id(1), false, now);
+    assert!(pool.finish(id(1), one.generation, false, now).is_some());
     assert_eq!(pool.connected(), 1);
-    assert!(!pool.admit(id(1), &first, now));
-    assert!(pool.admit(id(1), &first, Instant::now() + Duration::from_secs(2)));
+    assert!(pool.admit(id(1), &first, now).is_none());
+    assert!(
+        pool.admit(id(1), &first, Instant::now() + Duration::from_secs(2))
+            .is_some()
+    );
 }
 
 #[test]
@@ -77,7 +88,9 @@ fn withdrawn_candidate_does_not_close_or_reschedule_a_session() {
         (id(1), phone("127.0.0.1:1000".parse().unwrap())),
         (id(2), phone("127.0.0.1:1001".parse().unwrap())),
     ]);
-    assert_eq!(pool.schedule(visible.clone(), now).len(), 2);
+    let initial = pool.schedule(visible.clone(), now);
+    assert_eq!(initial.len(), 2);
+    let gen1 = initial.iter().find(|l| l.id == id(1)).unwrap().generation;
     for attempt in pool.active.values_mut() {
         attempt.connected = Some(now);
     }
@@ -85,11 +98,11 @@ fn withdrawn_candidate_does_not_close_or_reschedule_a_session() {
     assert!(pool.schedule(visible.clone(), now).is_empty());
     assert_eq!(pool.connected(), 2);
     assert!(matches!(
-        pool.finish(id(1), true, now),
-        Event::Retry {
+        pool.finish(id(1), gen1, true, now),
+        Some(Event::Retry {
             reason: Reason::IdleTimeout,
             ..
-        }
+        })
     ));
     let later = Instant::now() + Duration::from_secs(600);
     assert!(pool.schedule(visible.clone(), later).is_empty());
@@ -97,7 +110,7 @@ fn withdrawn_candidate_does_not_close_or_reschedule_a_session() {
     visible.insert(id(1), missing);
     let scheduled = pool.schedule(visible, later);
     assert_eq!(scheduled.len(), 1);
-    assert_eq!(scheduled[0].0, id(1));
+    assert_eq!(scheduled[0].id, id(1));
     assert_eq!(pool.connected(), 1);
 }
 
@@ -106,14 +119,14 @@ fn authenticated_uptime_uses_scheduler_clock_for_backoff() {
     let mut pool = Pool::default();
     let now = Instant::now();
     let peer = phone("127.0.0.1:1000".parse().unwrap());
-    assert!(pool.admit(id(1), &peer, now));
-    pool.finish(id(1), false, now);
+    let first = pool.admit(id(1), &peer, now).unwrap();
+    assert!(pool.finish(id(1), first.generation, false, now).is_some());
     let start = now + Duration::from_secs(2);
-    assert!(pool.admit(id(1), &peer, start));
+    let second = pool.admit(id(1), &peer, start).unwrap();
     pool.active.get_mut(&id(1)).unwrap().connected = Some(start);
     assert!(matches!(
-        pool.finish(id(1), true, start + STABLE),
-        Event::Retry { delay_secs: 1, .. }
+        pool.finish(id(1), second.generation, true, start + STABLE),
+        Some(Event::Retry { delay_secs: 1, .. })
     ));
 }
 
@@ -125,9 +138,17 @@ fn missing_candidate_gets_one_pinned_attempt_only_on_the_original_network() {
     let network = Some(Network::simulated(1));
     let disconnected = || {
         let mut pool = Pool::default();
-        assert!(pool.admit(id(1), &address, now));
-        pool.authenticated(id(1), *key.verifying_key(), network, now);
-        pool.finish(id(1), true, now + Duration::from_secs(120));
+        let first = pool.admit(id(1), &address, now).unwrap();
+        assert!(pool.authenticated(id(1), first.generation, *key.verifying_key(), network, now));
+        assert!(
+            pool.finish(
+                id(1),
+                first.generation,
+                true,
+                now + Duration::from_secs(120)
+            )
+            .is_some()
+        );
         assert_eq!(pool.connected(), 0);
         pool
     };
@@ -143,14 +164,14 @@ fn missing_candidate_gets_one_pinned_attempt_only_on_the_original_network() {
         )
         .is_none()
     );
-    let (_, hint) = pool
+    let (launch, hint) = pool
         .after_discovery(Browse::Observing { first: now }, &empty, due, |_| network)
         .unwrap();
     assert_eq!(hint.endpoint, address);
     assert_eq!(&hint.peer, key.verifying_key());
     assert_eq!(pool.connected(), 0);
-    pool.authenticated(id(1), hint.peer, network, due);
-    pool.finish(id(1), false, due);
+    assert!(pool.authenticated(id(1), launch.generation, hint.peer, network, due));
+    assert!(pool.finish(id(1), launch.generation, false, due).is_some());
     assert!(
         pool.after_discovery(
             Browse::Observing { first: now },
@@ -210,14 +231,19 @@ impl IdleRetry {
         let address = phone("127.0.0.1:1000".parse().unwrap());
         let peer = *SigningKey::from_slice(&[7; 32]).unwrap().verifying_key();
         let mut pool = Pool::default();
-        assert!(pool.admit(id(1), &address, start));
-        pool.authenticated(id(1), peer, network, start);
+        let first = pool.admit(id(1), &address, start).unwrap();
+        assert!(pool.authenticated(id(1), first.generation, peer, network, start));
         assert!(matches!(
-            pool.finish(id(1), true, start + Duration::from_secs(120)),
-            Event::Retry {
+            pool.finish(
+                id(1),
+                first.generation,
+                true,
+                start + Duration::from_secs(120)
+            ),
+            Some(Event::Retry {
                 reason: Reason::IdleTimeout,
                 delay_secs: 1,
-            }
+            })
         ));
         let mut retry = Self {
             pool,
@@ -231,7 +257,7 @@ impl IdleRetry {
         retry
     }
 
-    fn no_fresh_dial(&mut self, millis: u64, candidates: Candidates) -> Option<(Id, Recent)> {
+    fn no_fresh_dial(&mut self, millis: u64, candidates: Candidates) -> Option<(Launch, Recent)> {
         let now = self.start + Duration::from_millis(millis);
         assert!(self.pool.schedule(candidates.clone(), now).is_empty());
         self.pool.after_discovery(
@@ -247,16 +273,24 @@ impl IdleRetry {
 fn idle_retry_withdrawal_during_backoff_dials_original_peer_once() {
     let mut retry = IdleRetry::new();
     assert!(retry.no_fresh_dial(120_500, Candidates::new()).is_none());
-    let (device, hint) = retry
+    let (launch, hint) = retry
         .no_fresh_dial(121_000, Candidates::new())
         .expect("withdrawal during backoff should allow one pinned retry at t=121s");
-    assert_eq!(device, id(1));
+    assert_eq!(launch.id, id(1));
     assert_eq!(hint.endpoint, retry.address);
     assert_eq!(hint.peer, retry.peer);
-    assert!(retry.pool.active[&device].fallback);
-    retry
-        .pool
-        .finish(device, false, retry.start + Duration::from_secs(121));
+    assert!(retry.pool.active[&launch.id].fallback);
+    assert!(
+        retry
+            .pool
+            .finish(
+                launch.id,
+                launch.generation,
+                false,
+                retry.start + Duration::from_secs(121),
+            )
+            .is_some()
+    );
     assert!(retry.no_fresh_dial(130_000, Candidates::new()).is_none());
 }
 
@@ -266,7 +300,9 @@ fn idle_retry_visible_at_deadline_only_dials_fresh_candidate() {
     let visible = Candidates::from([(id(1), retry.address.clone())]);
     let due = retry.start + Duration::from_secs(121);
     let fresh = retry.pool.schedule(visible.clone(), due);
-    assert_eq!(fresh, [(id(1), retry.address)]);
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].id, id(1));
+    assert_eq!(fresh[0].endpoint, retry.address);
     assert!(!retry.pool.active[&id(1)].fallback);
     assert!(
         retry
@@ -293,18 +329,25 @@ fn idle_retry_move_then_withdrawal_invalidates_old_address() {
 #[test]
 fn idle_retry_success_without_rediscovery_does_not_rearm_fallback() {
     let mut retry = IdleRetry::new();
-    let (device, hint) = retry
+    let (launch, hint) = retry
         .no_fresh_dial(121_000, Candidates::new())
         .expect("expected a historical retry at t=121s");
     let connected = retry.start + Duration::from_secs(121);
-    retry
-        .pool
-        .authenticated(device, hint.peer, retry.network, connected);
+    assert!(retry.pool.authenticated(
+        launch.id,
+        launch.generation,
+        hint.peer,
+        retry.network,
+        connected
+    ));
     assert!(matches!(
-        retry
-            .pool
-            .finish(device, true, connected + Duration::from_secs(120)),
-        Event::Retry { delay_secs: 1, .. }
+        retry.pool.finish(
+            launch.id,
+            launch.generation,
+            true,
+            connected + Duration::from_secs(120)
+        ),
+        Some(Event::Retry { delay_secs: 1, .. })
     ));
     assert!(retry.no_fresh_dial(242_000, Candidates::new()).is_none());
 }
@@ -318,13 +361,19 @@ fn rotation_preserves_only_valid_hints_and_waits_for_new_snapshots() {
     let network = Some(Network::simulated(1));
     let online = || {
         let mut pool = Pool::default();
-        assert!(pool.admit(id(1), &address, at(240)));
-        pool.authenticated(id(1), *key.verifying_key(), network, at(240));
-        pool
+        let launch = pool.admit(id(1), &address, at(240)).unwrap();
+        assert!(pool.authenticated(
+            id(1),
+            launch.generation,
+            *key.verifying_key(),
+            network,
+            at(240),
+        ));
+        (pool, launch.generation)
     };
     let empty = Candidates::new();
     let observing = Browse::Observing { first: at(301) };
-    let mut pool = online();
+    let (mut pool, gen1) = online();
     assert!(
         pool.after_discovery(Browse::Gap, &empty, at(300), |_| network)
             .is_none()
@@ -334,15 +383,15 @@ fn rotation_preserves_only_valid_hints_and_waits_for_new_snapshots() {
             .is_none()
     );
     assert_eq!(pool.connected(), 1);
-    pool.finish(id(1), true, at(360));
+    assert!(pool.finish(id(1), gen1, true, at(360)).is_some());
     let (_, hint) = pool
         .after_discovery(observing, &empty, at(361), |_| network)
         .unwrap();
     assert_eq!(hint.peer, *key.verifying_key());
     assert!(pool.recent.is_empty());
     for late in [true, false] {
-        let mut pool = online();
-        pool.finish(id(1), false, at(300));
+        let (mut pool, gen1) = online();
+        assert!(pool.finish(id(1), gen1, false, at(300)).is_some());
         assert!(
             pool.after_discovery(Browse::Gap, &empty, at(301), |_| network)
                 .is_none()
@@ -375,7 +424,7 @@ fn rotation_preserves_only_valid_hints_and_waits_for_new_snapshots() {
         (Browse::Gap, 300, Some(Network::simulated(2))),
         (Browse::Gap, 420, network),
     ] {
-        let mut pool = online();
+        let (mut pool, _) = online();
         assert!(
             pool.after_discovery(phase, &empty, at(time), |_| evidence)
                 .is_none()
@@ -439,9 +488,17 @@ fn fresh_phones_are_not_starved_by_lower_ids() {
             Instant::now() + Duration::from_secs(round * 20),
         );
         assert_eq!(admitted.len(), MAX_HANDSHAKES);
-        for (id, _) in admitted {
-            seen.insert(id);
-            pool.finish(id, false, Instant::now() + Duration::from_secs(round * 20));
+        for launch in admitted {
+            seen.insert(launch.id);
+            assert!(
+                pool.finish(
+                    launch.id,
+                    launch.generation,
+                    false,
+                    Instant::now() + Duration::from_secs(round * 20),
+                )
+                .is_some()
+            );
         }
     }
     assert_eq!(seen.len(), phones.len());
@@ -479,7 +536,7 @@ fn probe_skips_a_silent_peer_and_stops_after_first_success() {
         Duration::from_secs(5),
         Duration::from_millis(150),
         |stopped, tick| {
-            while !stopped() && !tick(phones.clone())? {
+            while !stopped() && !tick(phones.clone(), Signals::default())? {
                 thread::sleep(Duration::from_millis(10));
             }
             Ok(())
@@ -710,5 +767,488 @@ fn transiently_missing_files_folder_does_not_crash_automatic_dial() {
     )
     .unwrap();
     assert!(events.contains(&Event::Connecting));
+    assert_eq!(events.last(), Some(&Event::Stopped));
+}
+
+fn ble_phone(addr: SocketAddr) -> Endpoint {
+    Endpoint {
+        media: crate::discovery::Medium::Ble.into(),
+        name: None,
+        addr,
+        kind: PeerKind(1),
+    }
+}
+
+#[test]
+fn mdns_endpoint_supersedes_unauthenticated_ble_handshake() {
+    let start = Instant::now();
+    let mut pool = Pool::default();
+    let ble_ep = ble_phone("192.168.1.12:1234".parse().unwrap());
+    let mdns_ep = phone("192.168.1.14:1234".parse().unwrap());
+    let first = pool.schedule(Candidates::from([(id(1), ble_ep)]), start);
+    assert_eq!(first.len(), 1);
+    assert!(!first[0].cancel.load(Ordering::Acquire));
+
+    let second = pool.schedule(
+        Candidates::from([(id(1), mdns_ep.clone())]),
+        start + Duration::from_millis(200),
+    );
+    assert_eq!(second.len(), 1);
+    assert!(first[0].cancel.load(Ordering::Acquire));
+    assert!(!second[0].cancel.load(Ordering::Acquire));
+    assert!(second[0].generation > first[0].generation);
+    assert_eq!(second[0].endpoint, mdns_ep);
+}
+
+#[test]
+fn same_address_reannouncement_does_not_restart_handshake() {
+    let start = Instant::now();
+    let mut pool = Pool::default();
+    let addr: SocketAddr = "192.168.1.12:1234".parse().unwrap();
+    let first = pool.schedule(Candidates::from([(id(1), ble_phone(addr))]), start);
+    assert_eq!(first.len(), 1);
+    // Repeated BLE or mDNS with the exact same address does not restart the handshake.
+    assert!(
+        pool.schedule(
+            Candidates::from([(id(1), ble_phone(addr))]),
+            start + Duration::from_millis(100),
+        )
+        .is_empty()
+    );
+    assert!(
+        pool.schedule(
+            Candidates::from([(id(1), phone(addr))]),
+            start + Duration::from_millis(200),
+        )
+        .is_empty()
+    );
+    // Another BLE-only address does not churn the existing BLE handshake either.
+    assert!(
+        pool.schedule(
+            Candidates::from([(id(1), ble_phone("192.168.1.13:1234".parse().unwrap()))]),
+            start + Duration::from_millis(300),
+        )
+        .is_empty()
+    );
+    assert!(!first[0].cancel.load(Ordering::Acquire));
+
+    // Once replaced by mDNS on a new address, repeated mDNS announcements do not restart it.
+    let mdns_addr: SocketAddr = "192.168.1.14:1234".parse().unwrap();
+    let second = pool.schedule(
+        Candidates::from([(id(1), phone(mdns_addr))]),
+        start + Duration::from_millis(400),
+    );
+    assert_eq!(second.len(), 1);
+    assert!(
+        pool.schedule(
+            Candidates::from([(id(1), phone(mdns_addr))]),
+            start + Duration::from_millis(500),
+        )
+        .is_empty()
+    );
+    assert!(!second[0].cancel.load(Ordering::Acquire));
+}
+
+#[test]
+fn authenticated_session_stays_stable_when_new_mdns_endpoint_arrives() {
+    let start = Instant::now();
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let network = Some(Network::simulated(1));
+    let mut pool = Pool::default();
+    let ble_ep = ble_phone("192.168.1.12:1234".parse().unwrap());
+    let launch = pool.admit(id(1), &ble_ep, start).unwrap();
+    assert!(pool.authenticated(
+        id(1),
+        launch.generation,
+        *key.verifying_key(),
+        network,
+        start + Duration::from_millis(100),
+    ));
+    assert_eq!(pool.connected(), 1);
+    assert!(pool.recent.is_empty());
+    // A new mDNS address must not disconnect or re-dial an already authenticated session.
+    assert!(
+        pool.schedule(
+            Candidates::from([(id(1), phone("192.168.1.14:1234".parse().unwrap()))]),
+            start + Duration::from_millis(200),
+        )
+        .is_empty()
+    );
+    assert!(!launch.cancel.load(Ordering::Acquire));
+    assert_eq!(pool.active[&id(1)].generation, launch.generation);
+    assert_eq!(pool.active[&id(1)].endpoint, ble_ep);
+}
+
+#[test]
+fn stale_events_from_superseded_or_cancelled_attempt_do_not_pollute_pool() {
+    let start = Instant::now();
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let network = Some(Network::simulated(1));
+    let mut pool = Pool::default();
+    let ble_ep = ble_phone("192.168.1.12:1234".parse().unwrap());
+    let mdns_ep = phone("192.168.1.14:1234".parse().unwrap());
+    let first = pool.admit(id(1), &ble_ep, start).unwrap();
+    let second = pool
+        .admit(id(1), &mdns_ep, start + Duration::from_millis(200))
+        .unwrap();
+    assert!(first.cancel.load(Ordering::Acquire));
+    // Late events from the superseded BLE thread are ignored completely.
+    assert!(!pool.is_current(id(1), first.generation));
+    assert!(!pool.is_connected(id(1), first.generation));
+    assert!(!pool.authenticated(
+        id(1),
+        first.generation,
+        *key.verifying_key(),
+        network,
+        start + Duration::from_millis(250),
+    ));
+    assert_eq!(pool.connected(), 0);
+    assert!(pool.recent.is_empty());
+    assert!(
+        pool.finish(
+            id(1),
+            first.generation,
+            false,
+            start + Duration::from_millis(300),
+        )
+        .is_none()
+    );
+    assert!(pool.cooldown.is_empty());
+    assert!(pool.is_current(id(1), second.generation));
+    assert!(!pool.is_connected(id(1), second.generation));
+    // The replacement mDNS attempt authenticates cleanly and starts with clean backoff.
+    assert!(pool.authenticated(
+        id(1),
+        second.generation,
+        *key.verifying_key(),
+        network,
+        start + Duration::from_millis(350),
+    ));
+    assert!(pool.is_connected(id(1), second.generation));
+    assert!(!pool.is_connected(id(1), first.generation));
+    assert_eq!(pool.connected(), 1);
+    assert_eq!(pool.recent.len(), 1);
+    assert!(matches!(
+        pool.finish(
+            id(1),
+            second.generation,
+            false,
+            start + Duration::from_millis(400),
+        ),
+        Some(Event::Retry {
+            reason: Reason::Disconnected,
+            delay_secs: 1,
+        })
+    ));
+}
+
+#[test]
+fn network_changed_frees_unauthenticated_handshake_slots() {
+    let start = Instant::now();
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let network = Some(Network::simulated(1));
+    let mut pool = Pool::default();
+    let connected = pool
+        .admit(id(1), &phone("192.168.1.11:1234".parse().unwrap()), start)
+        .unwrap();
+    assert!(pool.authenticated(
+        id(1),
+        connected.generation,
+        *key.verifying_key(),
+        network,
+        start
+    ));
+    let ble_pending = pool
+        .admit(
+            id(2),
+            &ble_phone("192.168.1.12:1234".parse().unwrap()),
+            start,
+        )
+        .unwrap();
+    let mdns_pending = pool
+        .admit(id(3), &phone("192.168.1.13:1234".parse().unwrap()), start)
+        .unwrap();
+
+    pool.network_changed();
+    assert!(!connected.cancel.load(Ordering::Acquire));
+    assert!(ble_pending.cancel.load(Ordering::Acquire));
+    assert!(mdns_pending.cancel.load(Ordering::Acquire));
+    assert_eq!(pool.connected(), 1);
+    assert!(pool.recent.is_empty());
+
+    let new_ep2 = phone("192.168.2.12:1234".parse().unwrap());
+    let new_ep3 = phone("192.168.2.13:1234".parse().unwrap());
+    let resumed = pool.schedule(
+        Candidates::from([
+            (id(1), phone("192.168.2.11:1234".parse().unwrap())),
+            (id(2), new_ep2.clone()),
+            (id(3), new_ep3.clone()),
+        ]),
+        start + Duration::from_millis(100),
+    );
+    assert_eq!(resumed.len(), 2);
+    assert_eq!(
+        resumed.iter().find(|l| l.id == id(2)).unwrap().endpoint,
+        new_ep2
+    );
+    assert_eq!(
+        resumed.iter().find(|l| l.id == id(3)).unwrap().endpoint,
+        new_ep3
+    );
+    // Late events from pre-change cancelled handshakes do not affect the new attempts.
+    assert!(
+        pool.finish(
+            id(2),
+            ble_pending.generation,
+            false,
+            start + Duration::from_millis(150),
+        )
+        .is_none()
+    );
+    assert!(pool.cooldown.is_empty());
+}
+
+#[test]
+fn replacing_one_device_handshake_preserves_other_devices_and_limits() {
+    let start = Instant::now();
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let mut pool = Pool::default();
+    let online = pool
+        .admit(id(10), &phone("192.168.1.10:1234".parse().unwrap()), start)
+        .unwrap();
+    assert!(pool.authenticated(
+        id(10),
+        online.generation,
+        *key.verifying_key(),
+        Some(Network::simulated(1)),
+        start,
+    ));
+    let ble1 = pool
+        .admit(
+            id(1),
+            &ble_phone("192.168.1.11:1234".parse().unwrap()),
+            start,
+        )
+        .unwrap();
+    let mdns2 = pool
+        .admit(id(2), &phone("192.168.1.12:1234".parse().unwrap()), start)
+        .unwrap();
+    let ble3 = pool
+        .admit(
+            id(3),
+            &ble_phone("192.168.1.13:1234".parse().unwrap()),
+            start,
+        )
+        .unwrap();
+    let mdns4 = pool
+        .admit(id(4), &phone("192.168.1.14:1234".parse().unwrap()), start)
+        .unwrap();
+    // MAX_HANDSHAKES (4) is full: a 5th new device is rejected.
+    assert!(
+        pool.admit(id(5), &phone("192.168.1.15:1234".parse().unwrap()), start)
+            .is_none()
+    );
+    // Address deduplication still blocks replacing id(1) with an address owned by id(2).
+    assert!(
+        pool.admit(
+            id(1),
+            &phone("192.168.1.12:1234".parse().unwrap()),
+            start + Duration::from_millis(100),
+        )
+        .is_none()
+    );
+    assert!(!ble1.cancel.load(Ordering::Acquire));
+
+    // Replacing id(1) with a fresh mDNS address succeeds even at MAX_HANDSHAKES without disturbing others.
+    let upgraded = pool
+        .admit(
+            id(1),
+            &phone("192.168.1.21:1234".parse().unwrap()),
+            start + Duration::from_millis(200),
+        )
+        .unwrap();
+    assert!(ble1.cancel.load(Ordering::Acquire));
+    assert!(!upgraded.cancel.load(Ordering::Acquire));
+    assert!(!online.cancel.load(Ordering::Acquire));
+    assert!(!mdns2.cancel.load(Ordering::Acquire));
+    assert!(!ble3.cancel.load(Ordering::Acquire));
+    assert!(!mdns4.cancel.load(Ordering::Acquire));
+    assert_eq!(pool.active.len(), 5);
+    assert_eq!(pool.connected(), 1);
+}
+
+#[test]
+fn probe_cancels_stale_handshake_on_network_change_and_connects_new_endpoint() {
+    let uid = "1234567";
+    let (ca, der) = test_ca();
+    let signer = SigningKey::from_slice(&[3; 32]).unwrap();
+    let verifying = *signer.verifying_key();
+    let creds = Credentials {
+        uid: uid.into(),
+        did: [1, 2, 3, 4],
+        leaf: test_leaf(&ca, "client", &signer),
+        signer,
+        anchor: Certificate::from_der(&der).unwrap(),
+    };
+    let key = SigningKey::from_slice(&[5; 32]).unwrap();
+    let did = URL_SAFE_NO_PAD.encode([5; 4]);
+    let cn = format!("lyra.{}.{did}.1", test_owner(&did, uid));
+    let leaf = test_leaf(&ca, &cn, &key);
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let live = UdpSocket::bind("127.0.0.1:0").unwrap();
+    live.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let initial = Candidates::from([(id(5), phone(silent.local_addr().unwrap()))]);
+    let updated = Candidates::from([(id(5), phone(live.local_addr().unwrap()))]);
+    let (tx, rx) = mpsc::channel();
+    let handle =
+        thread::spawn(move || run_fake_device(PeerKind(1), live, key, leaf, verifying, rx));
+    let mut step = 0;
+    let report = probe_with(
+        &creds,
+        Duration::from_secs(3),
+        Duration::from_millis(150),
+        |stopped, tick| {
+            while !stopped() {
+                let done = match step {
+                    0 => {
+                        step = 1;
+                        tick(initial.clone(), Signals::default())?
+                    }
+                    1 => {
+                        step = 2;
+                        tick(
+                            updated.clone(),
+                            Signals {
+                                network_changed: true,
+                                ble_hint: false,
+                            },
+                        )?
+                    }
+                    _ => tick(updated.clone(), Signals::default())?,
+                };
+                if done {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    drop(tx);
+    handle.join().unwrap().unwrap();
+    assert!(report.authenticated && report.logical_accepted);
+}
+
+#[test]
+fn run_with_network_change_cancels_silent_handshake_while_keeping_connected_peer() {
+    use std::cell::Cell;
+    let uid = "1234567";
+    let (ca, der) = test_ca();
+    let signer = SigningKey::from_slice(&[3; 32]).unwrap();
+    let verifying = *signer.verifying_key();
+    let creds = Credentials {
+        uid: uid.into(),
+        did: [1, 2, 3, 4],
+        leaf: test_leaf(&ca, "client", &signer),
+        signer,
+        anchor: Certificate::from_der(&der).unwrap(),
+    };
+    let spawn_peer = |n: u8, name: &str| {
+        let key = SigningKey::from_slice(&[n; 32]).unwrap();
+        let did = URL_SAFE_NO_PAD.encode([n; 4]);
+        let cn = format!("lyra.{}.{did}.1", test_owner(&did, uid));
+        let leaf = test_leaf(&ca, &cn, &key);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let endpoint = Endpoint {
+            media: crate::discovery::Medium::Mdns.into(),
+            name: Some(name.into()),
+            addr: socket.local_addr().unwrap(),
+            kind: PeerKind(1),
+        };
+        let (tx, rx) = mpsc::channel();
+        let handle =
+            thread::spawn(move || run_fake_device(PeerKind(1), socket, key, leaf, verifying, rx));
+        (endpoint, tx, handle)
+    };
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (steady_ep, steady_tx, steady_handle) = spawn_peer(6, "steady");
+    let (live_ep, live_tx, live_handle) = spawn_peer(5, "recovered");
+    let initial = Candidates::from([
+        (id(6), steady_ep.clone()),
+        (id(5), phone(silent.local_addr().unwrap())),
+    ]);
+    let switched = Candidates::from([(id(6), steady_ep), (id(5), live_ep)]);
+    let stage = Cell::new(0u8);
+    let stop = AtomicBool::new(false);
+    let limits = Limits {
+        target: ConnectionTarget::Auto,
+        until: Some(Instant::now() + Duration::from_secs(5)),
+        idle: Duration::from_secs(5),
+        stop: &stop,
+    };
+    let mut events = Vec::new();
+    run_with(
+        &limits,
+        false.into(),
+        &mut |event| {
+            if let Event::Online { devices } = &event {
+                match (stage.get(), devices.len()) {
+                    (0, 1) => {
+                        assert_eq!(devices[0].name.as_deref(), Some("steady"));
+                        stage.set(1);
+                    }
+                    (2, 2) => {
+                        assert!(devices.iter().any(|d| d.name.as_deref() == Some("steady")));
+                        assert!(
+                            devices
+                                .iter()
+                                .any(|d| d.name.as_deref() == Some("recovered"))
+                        );
+                        stage.set(3);
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+            events.push(event);
+            Ok(())
+        },
+        credentials::Cache::simulated(creds),
+        None,
+        |_, stopped, tick| {
+            while !stopped() {
+                let done = match stage.get() {
+                    0 => tick(initial.clone(), Signals::default())?,
+                    1 => {
+                        stage.set(2);
+                        tick(
+                            switched.clone(),
+                            Signals {
+                                network_changed: true,
+                                ble_hint: false,
+                            },
+                        )?
+                    }
+                    _ => tick(switched.clone(), Signals::default())?,
+                };
+                if done {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    drop(steady_tx);
+    drop(live_tx);
+    steady_handle.join().unwrap().unwrap();
+    live_handle.join().unwrap().unwrap();
+    assert_eq!(stage.get(), 3);
+    assert!(!events.iter().any(|e| matches!(e, Event::Retry { .. })));
     assert_eq!(events.last(), Some(&Event::Stopped));
 }

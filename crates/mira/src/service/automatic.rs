@@ -4,7 +4,7 @@ mod tests;
 use super::*;
 use crate::discovery::{Candidates, Signals, monitor};
 use p256::ecdsa::VerifyingKey;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::{collections::BTreeMap, sync::mpsc};
 
 use crate::discovery::DeviceId as Id;
@@ -12,10 +12,19 @@ const MAX_HANDSHAKES: usize = 4;
 const MAX_SESSIONS: usize = 16;
 
 struct Attempt {
+    generation: u64,
     endpoint: Endpoint,
     connected: Option<Instant>,
     fallback: bool,
     stale_network: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+struct Launch {
+    id: Id,
+    generation: u64,
+    endpoint: Endpoint,
+    cancel: Arc<AtomicBool>,
 }
 
 struct Recent {
@@ -33,6 +42,7 @@ enum Browse {
 
 #[derive(Default)]
 struct Pool {
+    next_generation: u64,
     active: BTreeMap<Id, Attempt>,
     recent: BTreeMap<Id, Recent>,
     cooldown: BTreeMap<Id, (Instant, Backoff)>,
@@ -42,9 +52,41 @@ impl Pool {
     fn network_changed(&mut self) {
         self.recent.clear();
         self.cooldown.clear();
-        for attempt in self.active.values_mut() {
-            attempt.stale_network = true;
+        self.active.retain(|_, attempt| {
+            if attempt.connected.is_some() {
+                attempt.stale_network = true;
+                true
+            } else {
+                attempt.cancel.store(true, Ordering::Release);
+                false
+            }
+        });
+    }
+
+    fn cancel_all(&self) {
+        for attempt in self.active.values() {
+            attempt.cancel.store(true, Ordering::Release);
         }
+    }
+
+    fn cancel_attempt(&mut self, id: Id, generation: u64) {
+        if self.is_current(id, generation)
+            && let Some(attempt) = self.active.remove(&id)
+        {
+            attempt.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn is_connected(&self, id: Id, generation: u64) -> bool {
+        self.active
+            .get(&id)
+            .is_some_and(|attempt| attempt.generation == generation && attempt.connected.is_some())
+    }
+
+    fn is_current(&self, id: Id, generation: u64) -> bool {
+        self.active
+            .get(&id)
+            .is_some_and(|attempt| attempt.generation == generation)
     }
 
     fn connected(&self) -> usize {
@@ -68,32 +110,57 @@ impl Pool {
         }
     }
 
-    fn admit(&mut self, id: Id, endpoint: &Endpoint, now: Instant) -> bool {
+    fn admit(&mut self, id: Id, endpoint: &Endpoint, now: Instant) -> Option<Launch> {
         let addr = endpoint.addr;
-        if self.active.len() >= MAX_SESSIONS
+        if self
+            .active
+            .iter()
+            .any(|(other, attempt)| *other != id && attempt.endpoint.addr == addr)
+        {
+            return None;
+        }
+        if let Some(existing) = self.active.get(&id) {
+            let supersede = existing.connected.is_none()
+                && !existing.endpoint.via_mdns()
+                && endpoint.via_mdns()
+                && existing.endpoint.addr != addr;
+            if !supersede {
+                return None;
+            }
+            existing.cancel.store(true, Ordering::Release);
+            self.active.remove(&id);
+        } else if self.active.len() >= MAX_SESSIONS
             || self.active.len() - self.connected() >= MAX_HANDSHAKES
-            || self.active.contains_key(&id)
-            || self.active.values().any(|a| a.endpoint.addr == addr)
             || self
                 .cooldown
                 .get(&id)
                 .is_some_and(|(until, _)| now < *until)
         {
-            return false;
+            return None;
         }
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
         self.active.insert(
             id,
             Attempt {
+                generation,
                 endpoint: endpoint.clone(),
                 connected: None,
                 fallback: false,
                 stale_network: false,
+                cancel: Arc::clone(&cancel),
             },
         );
-        true
+        Some(Launch {
+            id,
+            generation,
+            endpoint: endpoint.clone(),
+            cancel,
+        })
     }
 
-    fn schedule(&mut self, candidates: Candidates, now: Instant) -> Vec<(Id, Endpoint)> {
+    fn schedule(&mut self, candidates: Candidates, now: Instant) -> Vec<Launch> {
         self.cooldown.retain(|id, (until, _)| {
             *until > now
                 || candidates.contains_key(id)
@@ -105,18 +172,25 @@ impl Pool {
         candidates.sort_by_key(|(id, _)| self.cooldown.get(id).map(|(due, _)| *due));
         candidates
             .into_iter()
-            .filter(|(id, addr)| self.admit(*id, addr, now))
+            .filter_map(|(id, addr)| self.admit(id, &addr, now))
             .collect()
     }
 
     fn authenticated(
         &mut self,
         id: Id,
+        generation: u64,
         peer: VerifyingKey,
         network: Option<Network>,
         now: Instant,
-    ) {
-        let attempt = self.active.get_mut(&id).unwrap();
+    ) -> bool {
+        let Some(attempt) = self
+            .active
+            .get_mut(&id)
+            .filter(|attempt| attempt.generation == generation)
+        else {
+            return false;
+        };
         attempt.connected = Some(now);
         // Only a fresh mDNS dial on the current network may mint a ticket.
         if !attempt.fallback
@@ -134,6 +208,7 @@ impl Pool {
                 },
             );
         }
+        true
     }
 
     fn after_discovery(
@@ -142,7 +217,7 @@ impl Pool {
         candidates: &Candidates,
         now: Instant,
         network: impl Fn(std::net::SocketAddr) -> Option<Network>,
-    ) -> Option<(Id, Recent)> {
+    ) -> Option<(Launch, Recent)> {
         match browse {
             Browse::Failed => self.recent.clear(),
             Browse::Gap => self
@@ -168,7 +243,7 @@ impl Pool {
         now: Instant,
         network: impl Fn(std::net::SocketAddr) -> Option<Network>,
         ready: bool,
-    ) -> Option<(Id, Recent)> {
+    ) -> Option<(Launch, Recent)> {
         self.recent.retain(|id, recent| {
             recent.lease.fresh(now)
                 && candidates.iter().all(|(other, endpoint)| {
@@ -201,16 +276,18 @@ impl Pool {
                 && self.cooldown.get(id).is_none_or(|(due, _)| *due <= now)
         })?;
         let hint = self.recent.remove(&id)?;
-        if !hint.lease.matches(network(hint.endpoint.addr), now)
-            || !self.admit(id, &hint.endpoint, now)
-        {
+        if !hint.lease.matches(network(hint.endpoint.addr), now) {
             return None;
         }
+        let launch = self.admit(id, &hint.endpoint, now)?;
         self.active.get_mut(&id).unwrap().fallback = true;
-        Some((id, hint))
+        Some((launch, hint))
     }
 
-    fn finish(&mut self, id: Id, idle: bool, now: Instant) -> Event {
+    fn finish(&mut self, id: Id, generation: u64, idle: bool, now: Instant) -> Option<Event> {
+        if !self.is_current(id, generation) {
+            return None;
+        }
         let attempt = self.active.remove(&id).unwrap();
         let (until, backoff) = self
             .cooldown
@@ -231,10 +308,10 @@ impl Pool {
             Fault::Disconnected.warn();
             Reason::Disconnected
         };
-        Event::Retry {
+        Some(Event::Retry {
             reason,
             delay_secs: delay.as_secs(),
-        }
+        })
     }
 }
 
@@ -244,7 +321,7 @@ pub(crate) fn probe(
     hold: Duration,
 ) -> io::Result<ConnectionReport> {
     probe_with(creds, search, hold, |stopped, update| {
-        monitor(search, stopped, |peers, _| update(peers))
+        monitor(search, stopped, update)
     })
 }
 
@@ -252,37 +329,48 @@ fn probe_with(
     creds: &Credentials,
     search: Duration,
     hold: Duration,
-    observe: impl FnOnce(&dyn Fn() -> bool, &mut Tick<'_>) -> io::Result<()>,
+    observe: impl FnOnce(&dyn Fn() -> bool, &mut MonitorTick<'_>) -> io::Result<()>,
 ) -> io::Result<ConnectionReport> {
     let until = Instant::now()
         .checked_add(search)
         .ok_or_else(|| io::Error::other("搜索时长过大"))?;
     let claimed = AtomicBool::new(false);
-    let lifetime = Lifetime::AutoProbe {
-        until,
-        hold,
-        claimed: &claimed,
-    };
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel::<(Id, u64)>();
     let (winner, report) = mpsc::channel();
     let mut pool = Pool::default();
     let stopped = || claimed.load(Ordering::Acquire) || Instant::now() >= until;
     thread::scope(|scope| {
-        let result = observe(&stopped, &mut |candidates| {
-            for id in rx.try_iter() {
-                pool.finish(id, false, Instant::now());
+        let result = observe(&stopped, &mut |candidates, signals| {
+            if signals.network_changed {
+                pool.network_changed();
             }
-            for (id, addr) in pool.schedule(candidates, Instant::now()) {
+            for (id, generation) in rx.try_iter() {
+                pool.finish(id, generation, false, Instant::now());
+            }
+            if stopped() {
+                return Ok(true);
+            }
+            for launch in pool.schedule(candidates, Instant::now()) {
                 if stopped() {
-                    break;
+                    pool.cancel_attempt(launch.id, launch.generation);
+                    continue;
                 }
                 let tx = tx.clone();
                 let winner = winner.clone();
                 let claimed = &claimed;
                 thread::Builder::new().spawn_scoped(scope, move || {
+                    let lifetime = Lifetime::AutoProbe {
+                        until,
+                        hold,
+                        claimed,
+                        cancel: &launch.cancel,
+                    };
                     let mut won = false;
-                    let result = exchange(creds, addr, lifetime, None, |event| {
+                    let result = exchange(creds, launch.endpoint, lifetime, None, |event| {
                         if matches!(event, SessionEvent::Connected) {
+                            if launch.cancel.load(Ordering::Acquire) {
+                                return Err(io::Error::other("握手已取消"));
+                            }
                             won = !claimed.swap(true, Ordering::AcqRel);
                             if !won {
                                 return Err(io::Error::other("已有设备完成认证"));
@@ -293,7 +381,7 @@ fn probe_with(
                     if won {
                         let _ = winner.send(result.map_err(io::Error::other));
                     } else {
-                        let _ = tx.send(id);
+                        let _ = tx.send((launch.id, launch.generation));
                     }
                 })?;
             }
@@ -302,6 +390,7 @@ fn probe_with(
         // The winner continues its hold. Other handshakes stop on their next tick.
         if result.is_err() {
             claimed.store(true, Ordering::Release);
+            pool.cancel_all();
         }
         result
     })?;
@@ -334,8 +423,6 @@ pub(super) fn run(
     )
 }
 
-type Tick<'a> = dyn FnMut(Candidates) -> io::Result<bool> + 'a;
-
 type MonitorTick<'a> = dyn FnMut(Candidates, Signals) -> io::Result<bool> + 'a;
 
 fn run_with(
@@ -356,149 +443,170 @@ fn run_with(
     });
     let shared_clipboard = options.open()?;
     let mut pool = Pool::default();
-    let (tx, rx) = mpsc::channel::<(Id, Update)>();
-    let cancel = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel::<(Id, u64, Update)>();
     let stopped =
         || limits.stop.load(Ordering::Relaxed) || remaining(limits.until, SEARCH).is_zero();
     emit(Event::Searching)?;
     thread::scope(|scope| {
-        let mut tick = |candidates: Candidates,
-                        browse: Browse,
-                        signals: Signals|
-         -> io::Result<bool> {
-            if signals.ble_hint {
-                discovery.log(Kind::BleHint);
-            }
-            if signals.network_changed {
-                discovery.log(Kind::NetworkChange);
-                pool.network_changed();
-            }
-            if let Some(recorder) = recorder
-                && matches!(browse, Browse::Observing { .. })
-            {
-                slots.observe(recorder, &candidates, |id| {
-                    pool.active.contains_key(id)
-                        || pool.cooldown.contains_key(id)
-                        || pool.recent.contains_key(id)
-                });
-            }
-            for (id, update) in rx.try_iter() {
-                match update {
-                    Update::Authenticated(peer, network, at) => {
-                        pool.authenticated(id, peer, network, at);
-                        emit(pool.online())?;
-                        if pool.connected() == 1 {
-                            emit(Event::Connected)?;
-                        } else {
-                            emit(Event::Connections {
-                                count: pool.connected(),
-                            })?;
-                        }
-                    }
-                    Update::Session(event) => emit(event)?,
-                    Update::Finished(idle) => {
-                        let previous = pool.connected();
-                        let retry = pool.finish(id, idle, Instant::now());
-                        if pool.connected() != previous {
-                            emit(pool.online())?;
-                        }
-                        if pool.connected() == 0 {
-                            emit(retry)?;
-                        } else if pool.connected() != previous {
-                            emit(Event::Connections {
-                                count: pool.connected(),
-                            })?;
-                        }
-                    }
-                }
-            }
-            if stopped() {
-                return Ok(true);
-            }
-            let now = Instant::now();
-            let current = match cache.current() {
-                Ok(current) => current,
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
-                Err(_) => {
-                    pool.recent.clear();
-                    if !expired && pool.connected() == 0 {
-                        expired = true;
-                        emit(Event::PreparingCredentials)?;
-                    }
-                    return Ok(false);
-                }
-            };
-            if expired {
-                expired = false;
-                if pool.connected() == 0 {
-                    emit(Event::Searching)?;
-                }
-            }
-            let fresh = pool.schedule(candidates.clone(), now);
-            let fallback = pool.after_discovery(browse, &candidates, now, Network::for_peer);
-            let attempts = fresh.into_iter().map(|(id, addr)| (id, addr, None)).chain(
-                fallback.map(|(id, hint)| (id, hint.endpoint, Some((hint.peer, hint.lease)))),
-            );
-            for (id, addr, recovery) in attempts {
-                if pool.connected() == 0 {
-                    emit(Event::Connecting)?;
-                }
-                let creds = current.clone();
-                let tx = tx.clone();
-                let trace = slots.dial(recorder, &id);
-                let cancel_ref = &cancel;
-                let sharing = cache.sharing;
-                let mut clipboard = shared_clipboard.as_ref().map(ClipboardSync::fork);
-                thread::Builder::new().spawn_scoped(scope, move || {
-                    let mut connected = false;
-                    let pin = OnceLock::new();
-                    if let Some((peer, _)) = recovery {
-                        let _ = pin.set(peer);
-                    }
-                    let remote = addr.addr;
-                    let network = (recovery.is_none() && addr.via_mdns())
-                        .then(|| Network::for_peer(remote))
-                        .flatten();
-                    let lifetime = Lifetime::Persistent {
-                        trace,
-                        recovery: recovery.map(|(_, mut lease)| {
-                            lease.sharing = sharing;
-                            lease
-                        }),
-                        named_peer: Some(&pin),
-                        until: limits.until,
-                        idle: limits.idle,
-                        stop: cancel_ref,
-                    };
-                    let result = exchange(&creds, addr, lifetime, clipboard.as_mut(), |event| {
-                        trace.event(&event);
-                        let update = if matches!(event, SessionEvent::Connected) {
-                            connected = true;
-                            let verified = pin
-                                .get()
-                                .ok_or_else(|| io::Error::other("缺少设备身份证明"))?;
-                            Update::Authenticated(
-                                *verified,
-                                network.filter(|n| Network::for_peer(remote) == Some(*n)),
-                                Instant::now(),
-                            )
-                        } else {
-                            Update::Session(daemon_event(event))
-                        };
-                        tx.send((id, update)).map_err(io::Error::other)
-                    });
-                    trace.finish(
-                        cancel_ref.load(Ordering::Relaxed) || stopped(),
-                        connected,
-                        result.is_ok(),
-                    );
-                    let _ = tx.send((id, Update::Finished(result.is_ok())));
-                })?;
-            }
-            Ok(false)
-        };
-        // Keep sessions alive when interfaces disappear or mDNS needs restarting.
         let result = (|| {
+            let mut tick = |candidates: Candidates,
+                            browse: Browse,
+                            signals: Signals|
+             -> io::Result<bool> {
+                if signals.ble_hint {
+                    discovery.log(Kind::BleHint);
+                }
+                if signals.network_changed {
+                    discovery.log(Kind::NetworkChange);
+                    pool.network_changed();
+                }
+                if let Some(recorder) = recorder
+                    && matches!(browse, Browse::Observing { .. })
+                {
+                    slots.observe(recorder, &candidates, |id| {
+                        pool.active.contains_key(id)
+                            || pool.cooldown.contains_key(id)
+                            || pool.recent.contains_key(id)
+                    });
+                }
+                for (id, generation, update) in rx.try_iter() {
+                    match update {
+                        Update::Authenticated(peer, network, at) => {
+                            if pool.authenticated(id, generation, peer, network, at) {
+                                emit(pool.online())?;
+                                if pool.connected() == 1 {
+                                    emit(Event::Connected)?;
+                                } else {
+                                    emit(Event::Connections {
+                                        count: pool.connected(),
+                                    })?;
+                                }
+                            }
+                        }
+                        Update::Session(event) => {
+                            if pool.is_connected(id, generation) {
+                                emit(event)?;
+                            }
+                        }
+                        Update::Finished(idle) => {
+                            let previous = pool.connected();
+                            if let Some(retry) = pool.finish(id, generation, idle, Instant::now()) {
+                                if pool.connected() != previous {
+                                    emit(pool.online())?;
+                                }
+                                if pool.connected() == 0 {
+                                    emit(retry)?;
+                                } else if pool.connected() != previous {
+                                    emit(Event::Connections {
+                                        count: pool.connected(),
+                                    })?;
+                                }
+                            }
+                        }
+                    }
+                }
+                if stopped() {
+                    return Ok(true);
+                }
+                let now = Instant::now();
+                let current = match cache.current() {
+                    Ok(current) => current,
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        pool.recent.clear();
+                        if !expired && pool.connected() == 0 {
+                            expired = true;
+                            emit(Event::PreparingCredentials)?;
+                        }
+                        return Ok(false);
+                    }
+                };
+                if expired {
+                    expired = false;
+                    if pool.connected() == 0 {
+                        emit(Event::Searching)?;
+                    }
+                }
+                let fresh = pool.schedule(candidates.clone(), now);
+                let fallback = pool.after_discovery(browse, &candidates, now, Network::for_peer);
+                let attempts = fresh
+                    .into_iter()
+                    .map(|launch| (launch, None))
+                    .chain(fallback.map(|(launch, hint)| (launch, Some((hint.peer, hint.lease)))));
+                for (launch, recovery) in attempts {
+                    if pool.connected() == 0 {
+                        emit(Event::Connecting)?;
+                    }
+                    let creds = current.clone();
+                    let tx = tx.clone();
+                    let trace = slots.dial(recorder, &launch.id);
+                    let sharing = cache.sharing;
+                    let mut clipboard = shared_clipboard.as_ref().map(ClipboardSync::fork);
+                    thread::Builder::new().spawn_scoped(scope, move || {
+                        let mut connected = false;
+                        let pin = OnceLock::new();
+                        if let Some((peer, _)) = recovery {
+                            let _ = pin.set(peer);
+                        }
+                        let remote = launch.endpoint.addr;
+                        let network = (recovery.is_none() && launch.endpoint.via_mdns())
+                            .then(|| Network::for_peer(remote))
+                            .flatten();
+                        let lifetime = Lifetime::Persistent {
+                            trace,
+                            recovery: recovery.map(|(_, mut lease)| {
+                                lease.sharing = sharing;
+                                lease
+                            }),
+                            named_peer: Some(&pin),
+                            until: limits.until,
+                            idle: limits.idle,
+                            stop: &launch.cancel,
+                        };
+                        let result = exchange(
+                            &creds,
+                            launch.endpoint,
+                            lifetime,
+                            clipboard.as_mut(),
+                            |event| {
+                                if launch.cancel.load(Ordering::Acquire) {
+                                    return Err(io::Error::other("握手已取消"));
+                                }
+                                trace.event(&event);
+                                let update = if matches!(event, SessionEvent::Connected) {
+                                    connected = true;
+                                    let verified = pin
+                                        .get()
+                                        .ok_or_else(|| io::Error::other("缺少设备身份证明"))?;
+                                    Update::Authenticated(
+                                        *verified,
+                                        network.filter(|n| Network::for_peer(remote) == Some(*n)),
+                                        Instant::now(),
+                                    )
+                                } else {
+                                    Update::Session(daemon_event(event))
+                                };
+                                tx.send((launch.id, launch.generation, update))
+                                    .map_err(io::Error::other)
+                            },
+                        );
+                        trace.finish(
+                            launch.cancel.load(Ordering::Acquire) || stopped(),
+                            connected,
+                            result.is_ok(),
+                        );
+                        let _ = tx.send((
+                            launch.id,
+                            launch.generation,
+                            Update::Finished(result.is_ok()),
+                        ));
+                    })?;
+                }
+                Ok(false)
+            };
+            // Keep sessions alive when interfaces disappear or mDNS needs restarting.
             while !stopped() {
                 let mut failure = None;
                 let mut first_snapshot = None;
@@ -551,7 +659,7 @@ fn run_with(
             }
             Ok(())
         })();
-        cancel.store(true, Ordering::Relaxed);
+        pool.cancel_all();
         result
     })?;
     emit(Event::Stopped)

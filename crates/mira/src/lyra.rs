@@ -205,6 +205,7 @@ pub(crate) enum Lifetime<'a> {
     Probe(Duration),
     AutoProbe {
         claimed: &'a std::sync::atomic::AtomicBool,
+        cancel: &'a std::sync::atomic::AtomicBool,
         until: Instant,
         hold: Duration,
     },
@@ -619,7 +620,7 @@ fn exchange_with_checks(
             );
             ensure!(authorized(lease.sharing)?, "重连授权已变化");
             ensure!(
-                !stop.load(std::sync::atomic::Ordering::Relaxed)
+                !stop.load(std::sync::atomic::Ordering::Acquire)
                     && until.is_none_or(|end| Instant::now() < end),
                 "重连已停止"
             );
@@ -670,14 +671,17 @@ fn exchange_with_checks(
     let mut last_poll = Instant::now();
     const POLL_INTERVAL: Duration = Duration::from_millis(250);
     while Instant::now() < deadline {
-        if let Lifetime::AutoProbe { claimed, .. } = lifetime
+        if let Lifetime::AutoProbe {
+            claimed, cancel, ..
+        } = lifetime
             && !connected
-            && claimed.load(std::sync::atomic::Ordering::Acquire)
+            && (claimed.load(std::sync::atomic::Ordering::Acquire)
+                || cancel.load(std::sync::atomic::Ordering::Acquire))
         {
             break;
         }
         if let Lifetime::Persistent { stop, .. } = lifetime
-            && stop.load(std::sync::atomic::Ordering::Relaxed)
+            && stop.load(std::sync::atomic::Ordering::Acquire)
         {
             break;
         }
@@ -900,6 +904,20 @@ fn exchange_with_checks(
             lifetime
                 .bind_named_peer(peer_key.as_ref().context("缺少设备身份证明")?)
                 .inspect_err(|_| trace.log(Kind::AuthFailed))?;
+            if match lifetime {
+                Lifetime::Persistent { stop, .. } => {
+                    stop.load(std::sync::atomic::Ordering::Acquire)
+                }
+                Lifetime::AutoProbe {
+                    claimed, cancel, ..
+                } => {
+                    claimed.load(std::sync::atomic::Ordering::Acquire)
+                        || cancel.load(std::sync::atomic::Ordering::Acquire)
+                }
+                Lifetime::Probe(_) => false,
+            } {
+                break;
+            }
             let channel = LogicalChannel::from_logical(logical)?;
             main_channel = (channel.full != 0).then_some(channel);
             let ack = [integer(1, 3), message(4, &[])].concat();
@@ -938,7 +956,7 @@ fn exchange_with_checks(
     }
     if !connected {
         if let Lifetime::Persistent { stop, until, .. } = lifetime
-            && !stop.load(std::sync::atomic::Ordering::Relaxed)
+            && !stop.load(std::sync::atomic::Ordering::Acquire)
             && until.is_none_or(|end| Instant::now() < end)
         {
             trace.log(Kind::HandshakeTimeout);

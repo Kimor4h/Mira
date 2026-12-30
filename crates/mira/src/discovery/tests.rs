@@ -341,7 +341,7 @@ fn connect_selects_only_unique_named_private_phones() {
     state.observe(resolved("duplicate", "192.168.1.3", &phone()), &local);
     assert_eq!(state.candidates().len(), 2);
     for observation in state.mdns.values_mut() {
-        if let Observation::Remote(_, device, _) = observation {
+        if let Observation::Remote { device, .. } = observation {
             device.name = None;
         }
     }
@@ -518,6 +518,311 @@ fn named_selection_checks_ambiguity_across_sources() {
     ad.name = Some("Mi1".into());
     state.observe_ble(ad, Instant::now(), &net);
     assert!(state.named_peer("Mi1").is_err());
+}
+
+fn broadcast_for(flags: u16, id: [u8; 4], label: Option<&[u8]>) -> Vec<u8> {
+    let mut record = flags.to_be_bytes().to_vec();
+    record.push(1);
+    record.extend(id);
+    if let Some(label) = label {
+        record.extend([2, u8::try_from(label.len()).unwrap()]);
+        record.extend_from_slice(label);
+    }
+    record.extend([10, 3, 1]);
+    record.extend(42_731u16.to_be_bytes());
+    record
+}
+
+#[test]
+fn unnamed_mdns_inherits_ble_name_while_keeping_mdns_endpoint() {
+    let now = Instant::now();
+    let net = network("255.255.255.0");
+    for label in [None, Some(&b""[..]), Some(&b"   "[..])] {
+        let mut state = BrowseState::default();
+        state.observe(
+            resolved("one", "192.168.1.8", &broadcast_for(0, *b"Orca", label)),
+            &net.local,
+        );
+        assert_eq!(state.candidates().values().next().unwrap().name, None);
+        assert!(state.named_peer("").unwrap().is_none());
+
+        state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+        let peer = state.named_peer("nearby").unwrap().unwrap();
+        assert!(peer.via_mdns());
+        assert_eq!(peer.media.0, 0x06);
+        assert_eq!(peer.addr, "192.168.1.8:42731".parse().unwrap());
+        assert_eq!(peer.name.as_deref(), Some("nearby"));
+    }
+    // Presence-only BLE beacon (no endpoint) can also supply a missing mDNS name without dialing on its own.
+    let mut state = BrowseState::default();
+    state.observe_ble(beacon(None), now, &net);
+    assert!(state.candidates().is_empty());
+    state.observe(
+        resolved("one", "192.168.1.8", &broadcast_for(0, *b"Orca", None)),
+        &net.local,
+    );
+    let peer = state.named_peer("nearby").unwrap().unwrap();
+    assert!(peer.via_mdns());
+    assert_eq!(peer.media.0, 0x06);
+    assert_eq!(peer.addr, "192.168.1.8:42731".parse().unwrap());
+    // Whitespace-only BLE name never produces an empty name.
+    let mut state = BrowseState::default();
+    let mut blank = beacon(Some("192.168.1.150:1234"));
+    blank.name = Some("   ".into());
+    state.observe_ble(blank, now, &net);
+    state.observe(
+        resolved("one", "192.168.1.8", &broadcast_for(0, *b"Orca", None)),
+        &net.local,
+    );
+    assert_eq!(state.candidates().values().next().unwrap().name, None);
+}
+
+#[test]
+fn unnamed_mdns_preserves_duplicate_name_conflict_across_ble_peers() {
+    let now = Instant::now();
+    let net = network("255.255.255.0");
+    let mut state = BrowseState::default();
+    state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+    let mut second = beacon(Some("192.168.1.151:1234"));
+    second.id = *b"Seal";
+    state.observe_ble(second, now, &net);
+    state.observe(
+        resolved("one", "192.168.1.8", &broadcast_for(0, *b"Orca", None)),
+        &net.local,
+    );
+    assert!(state.named_peer("nearby").is_err());
+}
+
+#[test]
+fn mdns_and_ble_different_names_prefer_mdns_regardless_of_arrival_order() {
+    let now = Instant::now();
+    let net = network("255.255.255.0");
+    let ble_first = {
+        let mut state = BrowseState::default();
+        state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+        state.observe(resolved("one", "192.168.1.8", &phone()), &net.local);
+        state.candidates()
+    };
+    let mdns_first = {
+        let mut state = BrowseState::default();
+        state.observe(resolved("one", "192.168.1.8", &phone()), &net.local);
+        state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+        state.candidates()
+    };
+    assert_eq!(ble_first, mdns_first);
+    let peer = ble_first.values().next().unwrap();
+    assert_eq!(peer.name.as_deref(), Some("Mi1"));
+    assert_eq!(peer.addr, "192.168.1.8:42731".parse().unwrap());
+    assert_eq!(peer.media.0, 0x06);
+
+    // Arrival order independence also holds when mDNS is unnamed and BLE supplies the name.
+    let unnamed_ble_first = {
+        let mut state = BrowseState::default();
+        state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+        state.observe(
+            resolved("one", "192.168.1.8", &broadcast_for(0, *b"Orca", None)),
+            &net.local,
+        );
+        state.candidates()
+    };
+    let unnamed_mdns_first = {
+        let mut state = BrowseState::default();
+        state.observe(
+            resolved("one", "192.168.1.8", &broadcast_for(0, *b"Orca", None)),
+            &net.local,
+        );
+        state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+        state.candidates()
+    };
+    assert_eq!(unnamed_ble_first, unnamed_mdns_first);
+    let peer = unnamed_ble_first.values().next().unwrap();
+    assert_eq!(peer.name.as_deref(), Some("nearby"));
+    assert_eq!(peer.addr, "192.168.1.8:42731".parse().unwrap());
+}
+
+#[test]
+fn explicitly_hidden_name_never_leaks_across_media() {
+    let now = Instant::now();
+    let net = network("255.255.255.0");
+    for label in [&b"visible"[..], &[0xf5, 0xff, 0x80][..]] {
+        for ble_first in [true, false] {
+            let mut state = BrowseState::default();
+            if ble_first {
+                state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+            }
+            state.observe(
+                resolved(
+                    "one",
+                    "192.168.1.8",
+                    &broadcast_for(8, *b"Orca", Some(label)),
+                ),
+                &net.local,
+            );
+            if !ble_first {
+                state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+            }
+            let peer = state.candidates().into_values().next().unwrap();
+            assert_eq!(peer.name, None);
+            assert_eq!(peer.media.0, 0x06);
+            assert!(state.named_peer("nearby").unwrap().is_none());
+            assert!(state.named_peer("visible").unwrap().is_none());
+        }
+    }
+    // Hidden BLE advertisement never leaks even when mDNS has no name,
+    // while an explicit public mDNS name remains visible.
+    let mut state = BrowseState::default();
+    let mut hidden_ble = beacon(Some("192.168.1.150:1234"));
+    hidden_ble.name_hidden = true;
+    state.observe_ble(hidden_ble, now, &net);
+    assert_eq!(state.candidates().values().next().unwrap().name, None);
+    state.observe(
+        resolved("one", "192.168.1.8", &broadcast_for(0, *b"Orca", None)),
+        &net.local,
+    );
+    assert_eq!(state.candidates().values().next().unwrap().name, None);
+    state.observe(resolved("one", "192.168.1.8", &phone()), &net.local);
+    assert_eq!(
+        state.candidates().values().next().unwrap().name.as_deref(),
+        Some("Mi1")
+    );
+}
+
+#[test]
+fn ble_ttl_expiry_and_mdns_withdrawal_recompute_name_and_endpoint() {
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    let net = network("255.255.255.0");
+    let mut state = BrowseState::default();
+    state.observe_ble(beacon(Some("192.168.1.150:1234")), at(0), &net);
+    state.observe(
+        resolved("one", "192.168.1.8", &broadcast_for(0, *b"Orca", None)),
+        &net.local,
+    );
+    assert_eq!(
+        state.named_peer("nearby").unwrap().unwrap().addr,
+        "192.168.1.8:42731".parse().unwrap()
+    );
+    // BLE TTL expires at t=30s -> fallback name disappears, mDNS endpoint remains.
+    state.expire(at(30));
+    assert!(state.named_peer("nearby").unwrap().is_none());
+    let peer = state.candidates().into_values().next().unwrap();
+    assert_eq!(peer.name, None);
+    assert_eq!(peer.media.0, 0x04);
+    assert_eq!(peer.addr, "192.168.1.8:42731".parse().unwrap());
+    // Re-observe BLE at t=35s, then withdraw mDNS -> falls back to BLE endpoint and name.
+    state.observe_ble(beacon(Some("192.168.1.150:1234")), at(35), &net);
+    state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("one.{SERVICE}")),
+        &net.local,
+    );
+    let peer = state.named_peer("nearby").unwrap().unwrap();
+    assert_eq!(peer.media.0, 0x02);
+    assert_eq!(peer.addr, "192.168.1.150:1234".parse().unwrap());
+}
+
+#[test]
+fn ble_retriggers_probe_after_mdns_resolve_and_withdrawal() {
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    let mut scan = Discovery::new(network("255.255.255.0"), start);
+    assert!(scan.observe_ble(beacon(None), at(0), at(0)));
+    scan.schedule.queried(at(0));
+    scan.state.observe(
+        resolved("one", "192.168.1.8", &phone()),
+        &scan.network.local,
+    );
+    scan.state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("one.{SERVICE}")),
+        &scan.network.local,
+    );
+    // High window (20s) and cooldown (5s) have both ended; BLE sighting is still within 30s TTL.
+    scan.schedule.queried(at(22));
+    assert_eq!(scan.schedule.wait(at(24)), Duration::from_secs(4));
+    assert!(scan.observe_ble(beacon(None), at(24), at(24)));
+    assert!(scan.schedule.wait(at(24)).is_zero());
+    assert!(scan.state.candidates().is_empty());
+}
+
+#[test]
+fn mdns_partial_withdrawal_with_remaining_instance_does_not_retrigger_ble_probe() {
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    let mut scan = Discovery::new(network("255.255.255.0"), start);
+    assert!(scan.observe_ble(beacon(None), at(0), at(0)));
+    scan.state.observe(
+        resolved("one", "192.168.1.8", &phone()),
+        &scan.network.local,
+    );
+    scan.state.observe(
+        resolved("two", "192.168.1.9", &phone()),
+        &scan.network.local,
+    );
+    scan.state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("one.{SERVICE}")),
+        &scan.network.local,
+    );
+    assert!(!scan.observe_ble(beacon(None), at(24), at(24)));
+    assert_eq!(scan.state.candidates().len(), 1);
+    scan.state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("two.{SERVICE}")),
+        &scan.network.local,
+    );
+    assert!(scan.observe_ble(beacon(None), at(25), at(25)));
+    assert!(scan.state.candidates().is_empty());
+}
+
+#[test]
+fn ble_probe_cooldown_repeats_and_post_cooldown_retrigger() {
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    let mut scan = Discovery::new(network("255.255.255.0"), start);
+    assert!(scan.observe_ble(beacon(None), at(0), at(0)));
+    // Repeated identical packets neither fire during cooldown nor refresh the high window after cooldown.
+    assert!(!scan.observe_ble(beacon(None), at(2), at(2)));
+    assert!(!scan.observe_ble(beacon(None), at(6), at(6)));
+    scan.schedule.queried(at(20));
+    assert_eq!(scan.schedule.wait(at(20)), Duration::from_secs(6));
+    // Valid withdrawal during cooldown is suppressed until cooldown expires, then succeeds.
+    assert!(!scan.observe_ble(beacon(None), at(25), at(25)));
+    scan.state.observe(
+        resolved("one", "192.168.1.8", &phone()),
+        &scan.network.local,
+    );
+    scan.state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("one.{SERVICE}")),
+        &scan.network.local,
+    );
+    assert!(scan.observe_ble(beacon(None), at(26), at(26)));
+    scan.state.observe(
+        resolved("two", "192.168.1.9", &phone()),
+        &scan.network.local,
+    );
+    scan.state.observe(
+        ServiceEvent::ServiceRemoved(SERVICE.into(), format!("two.{SERVICE}")),
+        &scan.network.local,
+    );
+    // At t=29s we are inside the 5s cooldown from t=26s.
+    assert!(!scan.observe_ble(beacon(None), at(29), at(29)));
+    // Once cooldown ends at t=31s, the same BLE beacon retriggers probing.
+    assert!(scan.observe_ble(beacon(None), at(31), at(31)));
+    assert!(!scan.observe_ble(beacon(None), at(37), at(37)));
+}
+
+#[test]
+fn ble_ttl_expiry_and_network_change_reset_probe_state() {
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    let mut scan = Discovery::new(network("255.255.255.0"), start);
+    assert!(scan.observe_ble(beacon(None), at(0), at(0)));
+    assert!(!scan.observe_ble(beacon(None), at(10), at(10)));
+    // After 30s without updates (t=40s), BLE entry expires and rediscovery retriggers probing.
+    scan.state.expire(at(40));
+    assert_eq!(scan.state.snapshot(1).ble_observed, 0);
+    assert!(scan.observe_ble(beacon(None), at(40), at(40)));
+    // Network change resets both BLE probe state and schedule cooldown immediately.
+    assert!(scan.refresh(network("255.255.255.128"), at(42)));
+    assert!(scan.observe_ble(beacon(None), at(42), at(42)));
+    assert!(scan.state.candidates().is_empty());
 }
 
 // Opt-in: use a private UDP port and only loopback. No phone or credentials required.

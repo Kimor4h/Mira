@@ -22,6 +22,19 @@ impl BrowseState {
             .retain(|_, entry| now.saturating_duration_since(entry.last_seen) < BLE_TTL);
     }
 
+    fn has_mdns_endpoint(&self, key: DeviceId) -> bool {
+        self.mdns.values().any(|obs| {
+            matches!(obs, Observation::Remote { id, device, .. }
+            if *id == key.id && device.device_type == key.device_type)
+        })
+    }
+
+    pub(super) fn defer_ble_probe(&mut self, key: DeviceId) {
+        if let Some(sighting) = self.ble.get_mut(&key) {
+            sighting.needs_probe = false;
+        }
+    }
+
     /// Only changes in presence should raise the query rate. Repeated
     /// identical packets just refresh this source's own expiry.
     pub(super) fn observe_ble(
@@ -42,11 +55,7 @@ impl BrowseState {
         if previous.is_some_and(|entry| entry.last_seen > seen) {
             return false;
         }
-        let needs_probe = ad.address.is_none()
-            && !self.mdns.values().any(|obs| {
-                matches!(obs, Observation::Remote(id, device, _)
-                if *id == key.id && device.device_type == key.device_type)
-            });
+        let needs_probe = ad.address.is_none() && !self.has_mdns_endpoint(key);
         let hint = needs_probe && previous.is_none_or(|prev| !prev.needs_probe || prev.ad != ad);
         self.ble.insert(
             key,
@@ -76,6 +85,15 @@ impl BrowseState {
                 );
                 let key = service.get_fullname().to_ascii_lowercase();
                 if self.mdns.len() < MAX_SERVICES || self.mdns.contains_key(&key) {
+                    if let Observation::Remote { id, device, .. } = &status {
+                        let device_id = DeviceId {
+                            device_type: device.device_type,
+                            id: *id,
+                        };
+                        if let Some(sighting) = self.ble.get_mut(&device_id) {
+                            sighting.needs_probe = false;
+                        }
+                    }
                     self.mdns.insert(key, status);
                 }
             }
@@ -101,35 +119,60 @@ impl BrowseState {
 
     pub(super) fn candidates(&self) -> Candidates {
         let mut candidates = Candidates::new();
+        let mut mdns_hidden = HashSet::new();
         for observation in self.mdns.values() {
-            if let Observation::Remote(id, device, addr) = observation {
+            if let Observation::Remote {
+                id,
+                device,
+                addr,
+                name_hidden,
+            } = observation
+            {
                 let key = DeviceId {
                     device_type: device.device_type,
                     id: *id,
                 };
+                let visible_name = (!name_hidden)
+                    .then_some(device.name.as_deref())
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned);
                 let peer = candidates.entry(key).or_insert_with(|| Endpoint {
                     media: MediumSet::from(Medium::Mdns),
                     addr: *addr,
                     kind: PeerKind(device.device_type),
-                    name: device.name.clone(),
+                    name: visible_name.clone(),
                 });
                 if addr.is_ipv4() {
                     peer.addr = *addr;
                 }
-                if peer.name.is_none() {
-                    peer.name.clone_from(&device.name);
+                if *name_hidden {
+                    mdns_hidden.insert(key);
+                    peer.name = None;
+                } else if !mdns_hidden.contains(&key) && peer.name.is_none() {
+                    peer.name = visible_name;
                 }
             }
         }
         for (id, sighting) in &self.ble {
+            let ble_name = (!sighting.ad.name_hidden)
+                .then_some(sighting.ad.name.as_deref())
+                .flatten()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
             if let Some(peer) = candidates.get_mut(id) {
                 peer.media.insert(Medium::Ble);
+                if peer.name.is_none() && !mdns_hidden.contains(id) {
+                    peer.name = ble_name;
+                }
             } else if let Some(addr) = sighting.ad.address {
                 candidates.insert(
                     *id,
                     Endpoint {
                         addr: addr.into(),
-                        name: sighting.ad.name.clone(),
+                        name: ble_name,
                         kind: PeerKind(id.device_type),
                         media: MediumSet::from(Medium::Ble),
                     },
@@ -170,7 +213,7 @@ impl BrowseState {
                 Observation::Local => result.local += 1,
                 Observation::Invalid => result.invalid += 1,
                 Observation::NoEndpoint => result.missing_endpoint += 1,
-                Observation::Remote(..) => (),
+                Observation::Remote { .. } => (),
             }
         }
         result.devices = self

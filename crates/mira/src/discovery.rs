@@ -70,7 +70,7 @@ impl Report {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PeerKind(pub u8);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct DeviceId {
     pub device_type: u8,
     pub id: [u8; 4],
@@ -129,7 +129,12 @@ enum Observation {
     Local,
     Invalid,
     NoEndpoint,
-    Remote([u8; 4], Device, SocketAddr),
+    Remote {
+        id: [u8; 4],
+        device: Device,
+        addr: SocketAddr,
+        name_hidden: bool,
+    },
 }
 
 fn classify(
@@ -160,14 +165,15 @@ fn classify(
     let Some(ip) = candidate else {
         return Observation::NoEndpoint;
     };
-    Observation::Remote(
-        ad.id,
-        Device {
+    Observation::Remote {
+        id: ad.id,
+        device: Device {
             name: ad.name,
             device_type: ad.kind,
         },
-        SocketAddr::new(ip, port.get()),
-    )
+        addr: SocketAddr::new(ip, port.get()),
+        name_hidden: ad.name_hidden,
+    }
 }
 
 fn usable(ip: IpAddr) -> bool {
@@ -254,6 +260,29 @@ impl Discovery {
         self.state = BrowseState::default();
         self.schedule = Schedule::new(now);
         true
+    }
+    fn observe_ble(
+        &mut self,
+        ad: advertisement::ble::Advertisement,
+        seen: Instant,
+        now: Instant,
+    ) -> bool {
+        if now.saturating_duration_since(seen) >= state::BLE_TTL {
+            return false;
+        }
+        let key = DeviceId {
+            device_type: ad.kind,
+            id: ad.id,
+        };
+        if !self.state.observe_ble(ad, seen, &self.network) {
+            return false;
+        }
+        if self.schedule.hint(now) {
+            true
+        } else {
+            self.state.defer_ble_probe(key);
+            false
+        }
     }
 }
 
@@ -349,13 +378,11 @@ fn browse(
         state.ble_extended = scanner.as_ref().and_then(ble::BleScanner::extended);
         let mut ble_hint = false;
         for (seen, fragments) in scanner.iter().flat_map(ble::BleScanner::pending) {
-            if now.saturating_duration_since(seen) < state::BLE_TTL
-                && let Some(ad) = fragments.decode()
-                && state.observe_ble(ad, seen, &discovery.network)
-            {
-                ble_hint |= discovery.schedule.hint(now);
+            if let Some(ad) = fragments.decode() {
+                ble_hint |= discovery.observe_ble(ad, seen, now);
             }
         }
+        let state = &mut discovery.state;
         if let Some(emit) = callback.as_deref_mut() {
             state.notify_if_changed(&mut previous, emit)?;
         }

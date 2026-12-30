@@ -143,5 +143,7 @@ fn checksum_and_invalid_fields_fail_closed() {
     }
     let mut hidden = [&HEADER[..], &[0x21, 0xff]].concat();
     hidden[1] = 8;
-    assert!(decode(&hidden).unwrap().name.is_none());
+    let decoded = decode(&hidden).unwrap();
+    assert!(decoded.name.is_none());
+    assert!(decoded.name_hidden);
 }
