@@ -22,7 +22,7 @@ struct Attempt {
     display_name: Option<String>,
     connected: Option<Instant>,
     fallback: bool,
-    stale_network: bool,
+    stale_source: bool,
     gate: Arc<HandshakeGate>,
 }
 
@@ -84,6 +84,18 @@ enum Browse {
     Observing { first: Instant },
 }
 
+impl Browse {
+    fn snapshot(self, signals: &Signals, now: Instant) -> Self {
+        if signals.mdns_unavailable {
+            return Self::Gap;
+        }
+        match self {
+            Self::Observing { .. } if !signals.network_changed => self,
+            _ => Self::Observing { first: now },
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Surface {
     Searching,
@@ -138,12 +150,23 @@ impl Pool {
         connected_changed
     }
 
+    fn mdns_unavailable(&mut self) {
+        self.active.retain(|_, attempt| {
+            if attempt.connected.is_some() || attempt.fallback || !attempt.endpoint.via_mdns() {
+                return true;
+            }
+            // A committed handshake can finish, but cannot issue a new recovery lease.
+            attempt.stale_source = true;
+            !attempt.gate.try_cancel_handshake()
+        });
+    }
+
     fn network_changed(&mut self) {
         self.recent.clear();
         self.cooldown.clear();
         self.active.retain(|_, attempt| {
             if attempt.connected.is_some() || !attempt.gate.try_cancel_handshake() {
-                attempt.stale_network = true;
+                attempt.stale_source = true;
                 true
             } else {
                 false
@@ -245,7 +268,7 @@ impl Pool {
                 endpoint: endpoint.clone(),
                 connected: None,
                 fallback: false,
-                stale_network: false,
+                stale_source: false,
                 gate: Arc::clone(&gate),
             },
         );
@@ -301,7 +324,7 @@ impl Pool {
         attempt.connected = Some(now);
         // Only a fresh mDNS dial on the current network may mint a ticket.
         if !attempt.fallback
-            && !attempt.stale_network
+            && !attempt.stale_source
             && attempt.endpoint.via_mdns()
             && let Some(network) = network
             && self.recent.len() < MAX_SESSIONS
@@ -326,34 +349,14 @@ impl Pool {
         now: Instant,
         network: impl Fn(std::net::SocketAddr) -> Option<Network>,
     ) -> Option<(Launch, Recent)> {
-        match browse {
-            Browse::Failed => self.recent.clear(),
-            Browse::Gap => self
-                .recent
-                .retain(|_, hint| hint.lease.matches(network(hint.endpoint.addr), now)),
-            // The first snapshot precedes delivery of any browse events. Fresh
-            // candidates can dial immediately, but absence isn't reliable yet.
-            Browse::Observing { first } => {
-                return self.recover(
-                    candidates,
-                    now,
-                    network,
-                    now.saturating_duration_since(first) >= Duration::from_secs(2),
-                );
-            }
-        }
-        None
-    }
-
-    fn recover(
-        &mut self,
-        candidates: &Candidates,
-        now: Instant,
-        network: impl Fn(std::net::SocketAddr) -> Option<Network>,
-        ready: bool,
-    ) -> Option<(Launch, Recent)> {
+        // A fresh BLE address can invalidate an old lease even during an mDNS gap.
         self.recent.retain(|id, recent| {
-            recent.lease.fresh(now)
+            let valid = match browse {
+                Browse::Failed => false,
+                Browse::Gap => recent.lease.matches(network(recent.endpoint.addr), now),
+                Browse::Observing { .. } => recent.lease.fresh(now),
+            };
+            valid
                 && candidates.iter().all(|(other, endpoint)| {
                     if other == id {
                         // Backoff leaves no active attempt. A fresh handshake
@@ -365,7 +368,11 @@ impl Pool {
                     }
                 })
         });
-        if !ready
+        // Absence is only meaningful after two uninterrupted seconds of mDNS.
+        let Browse::Observing { first } = browse else {
+            return None;
+        };
+        if now.saturating_duration_since(first) < Duration::from_secs(2)
             || self
                 .active
                 .values()
@@ -482,6 +489,8 @@ where
             }
             if signals.network_changed {
                 pool.network_changed();
+            } else if signals.mdns_unavailable {
+                pool.mdns_unavailable();
             }
             if stopped() {
                 return Ok(true);
@@ -512,7 +521,7 @@ where
             }
             Ok(stopped())
         });
-        // The winner continues its hold. Other handshakes stop on their next tick.
+        // An observer error cancels even the winner's hold before joining workers.
         if result.is_err() {
             claim.abort();
             pool.cancel_all();
@@ -576,7 +585,7 @@ fn run_with(
         let result = (|| {
             let mut tick = |candidates: Candidates,
                             browse: Browse,
-                            signals: Signals|
+                            mut signals: Signals|
              -> io::Result<bool> {
                 let drain_updates = |pool: &mut Pool,
                                      surface: &mut Surface,
@@ -627,6 +636,14 @@ fn run_with(
                 };
                 if signals.ble_hint {
                     discovery.log(Kind::BleHint);
+                }
+                if signals.mdns_unavailable {
+                    pool.mdns_unavailable();
+                }
+                if signals.names_incomplete {
+                    // Cached names can outlive their last discovery sighting.
+                    signals.hidden_names.extend(pool.active.keys().copied());
+                    signals.hidden_names.extend(pool.recent.keys().copied());
                 }
                 if pool.sync_display_names(&candidates, &signals.hidden_names) {
                     emit(pool.online())?;
@@ -762,21 +779,13 @@ fn run_with(
             // Keep sessions alive when interfaces disappear or mDNS needs restarting.
             while !stopped() {
                 let mut failure = None;
-                let mut first_snapshot = None;
+                let mut browse = Browse::Gap;
                 let result = observe(
                     remaining(limits.until, Duration::from_secs(300)),
                     &stopped,
                     &mut |candidates, signals| {
-                        if signals.network_changed {
-                            first_snapshot = None;
-                        }
-                        match tick(
-                            candidates,
-                            Browse::Observing {
-                                first: *first_snapshot.get_or_insert_with(Instant::now),
-                            },
-                            signals,
-                        ) {
+                        browse = browse.snapshot(&signals, Instant::now());
+                        match tick(candidates, browse, signals) {
                             Ok(done) => Ok(done),
                             Err(error) => {
                                 failure = Some(error);

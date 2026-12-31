@@ -58,6 +58,43 @@ fn ble_and_pre_change_attempts_cannot_mint_recovery_leases() {
 }
 
 #[test]
+fn mdns_loss_replaces_pending_dial_with_ble_but_keeps_authenticated_sessions() {
+    let now = Instant::now();
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let network = Some(Network::simulated(1));
+    let mut pool = Pool::default();
+    let old = phone("192.168.1.20:1234".parse().unwrap());
+    let pending = pool.admit(id(1), &old, now).unwrap();
+    let other = phone("192.168.1.21:1234".parse().unwrap());
+    let connected = pool.admit(id(2), &other, now).unwrap();
+    assert!(pool.authenticated(
+        id(2),
+        connected.generation,
+        *key.verifying_key(),
+        network,
+        now
+    ));
+
+    pool.mdns_unavailable();
+    assert!(pending.gate.is_stopped());
+    assert!(!connected.gate.is_stopped());
+    assert!(pool.is_connected(id(2), connected.generation));
+    let new = ble_phone("192.168.1.22:1234".parse().unwrap());
+    let launches = pool.schedule(Candidates::from([(id(1), new.clone())]), now);
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].endpoint, new);
+    assert!(!launches[0].endpoint.via_mdns());
+    assert!(pool.authenticated(
+        id(1),
+        launches[0].generation,
+        *key.verifying_key(),
+        network,
+        now
+    ));
+    assert!(!pool.recent.contains_key(&id(1)));
+}
+
+#[test]
 fn reconnect_is_independent_and_deduplicated() {
     let mut pool = Pool::default();
     let now = Instant::now();
@@ -267,6 +304,54 @@ impl IdleRetry {
             |_| self.network,
         )
     }
+}
+
+#[test]
+fn mdns_gap_restarts_observation_before_reusing_a_lease() {
+    let mut retry = IdleRetry::new();
+    let unavailable = Signals {
+        mdns_unavailable: true,
+        ..Signals::default()
+    };
+    let mut browse = Browse::Observing { first: retry.start };
+    let empty = Candidates::new();
+    for (millis, offline) in [
+        (121_000, true),
+        (125_000, true),
+        (126_000, false),
+        (127_999, false),
+        (128_000, false),
+    ] {
+        let now = retry.start + Duration::from_millis(millis);
+        let signals = if offline {
+            unavailable.clone()
+        } else {
+            Signals::default()
+        };
+        browse = browse.snapshot(&signals, now);
+        assert_eq!(matches!(browse, Browse::Gap), offline);
+        let dial = retry
+            .pool
+            .after_discovery(browse, &empty, now, |_| retry.network);
+        assert_eq!(dial.is_some(), millis == 128_000);
+    }
+}
+
+#[test]
+fn new_ble_address_during_mdns_gap_invalidates_the_old_lease() {
+    let mut retry = IdleRetry::new();
+    let now = retry.start + Duration::from_secs(121);
+    let moved = ble_phone("127.0.0.1:1001".parse().unwrap());
+    let visible = Candidates::from([(id(1), moved.clone())]);
+    let launches = retry.pool.schedule(visible.clone(), now);
+    assert_eq!(launches[0].endpoint, moved);
+    assert!(
+        retry
+            .pool
+            .after_discovery(Browse::Gap, &visible, now, |_| retry.network)
+            .is_none()
+    );
+    assert!(retry.pool.recent.is_empty());
 }
 
 #[test]
@@ -2207,8 +2292,9 @@ fn run_with_syncs_hidden_name_to_online_events_without_reconnecting() {
                 match (stage.get(), devices.first().and_then(|d| d.name.as_deref())) {
                     (0, Some("nearby")) => stage.set(1),
                     (2, None) => stage.set(3),
-                    (4, Some("Mi1")) => {
-                        stage.set(5);
+                    (4, Some("Mi1")) => stage.set(5),
+                    (5, None) => {
+                        stage.set(6);
                         stop.store(true, Ordering::Relaxed);
                     }
                     _ => {}
@@ -2251,6 +2337,13 @@ fn run_with_syncs_hidden_name_to_online_events_without_reconnecting() {
                             Signals::default(),
                         )?
                     }
+                    5 => tick(
+                        Candidates::new(),
+                        Signals {
+                            names_incomplete: true,
+                            ..Signals::default()
+                        },
+                    )?,
                     _ => tick(
                         Candidates::from([(id(5), restored_ep.clone())]),
                         Signals::default(),
@@ -2267,7 +2360,7 @@ fn run_with_syncs_hidden_name_to_online_events_without_reconnecting() {
     .unwrap();
     drop(tx);
     handle.join().unwrap().unwrap();
-    assert_eq!(stage.get(), 5);
+    assert_eq!(stage.get(), 6);
     // Stayed connected throughout: exactly 1 Connected event and zero Retry events.
     assert_eq!(
         events
@@ -2286,7 +2379,7 @@ fn run_with_syncs_hidden_name_to_online_events_without_reconnecting() {
         .collect();
     assert_eq!(
         online_names,
-        [Some("nearby".into()), None, Some("Mi1".into())]
+        [Some("nearby".into()), None, Some("Mi1".into()), None]
     );
 }
 
