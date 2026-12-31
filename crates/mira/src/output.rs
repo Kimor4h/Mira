@@ -33,7 +33,7 @@ pub(super) fn display(mut out: impl Write, cli: &Cli, report: &Report) -> io::Re
         if report.mdns_error {
             writeln!(
                 out,
-                "mDNS 发现服务异常（已降级，IPv4 {}  |  IPv6 {}）",
+                "mDNS 发现服务异常或状态查询失败（IPv4 {}  |  IPv6 {}）",
                 report.mdns_ipv4, report.mdns_ipv6
             )?;
         } else {

@@ -75,11 +75,13 @@ fn build_checks(input: &DoctorInputs<'_>) -> Vec<DoctorCheckItem> {
         }
     };
 
-    if discovery.ble_available {
+    if discovery.ble_available || discovery.ble_observed > 0 {
         network.summary.push_str(&format!(
             " BLE 已观测 {} 台，其中 {} 台提供同网端点。",
             discovery.ble_observed, discovery.ble_endpoints
         ));
+    }
+    if discovery.ble_available {
         if discovery.ble_extended == Some(false) {
             network
                 .summary
@@ -89,8 +91,10 @@ fn build_checks(input: &DoctorInputs<'_>) -> Vec<DoctorCheckItem> {
                 " 当前 BLE 扩展扫描异常，已回退传统扫描运行，可能无法收到手机扩展 BLE 广播。",
             );
         }
-    } else {
+    } else if network.status == "ok" {
         network.summary.push_str(" BLE 扫描不可用，继续使用 mDNS。");
+    } else {
+        network.summary.push_str(" BLE 扫描不可用。");
     }
 
     let account = match &input.account {
@@ -399,6 +403,48 @@ mod tests {
         assert_eq!(checks[2].status, "ok");
         assert_eq!(checks[3].status, "ok");
         assert_eq!(checks[4].status, "warn");
+    }
+
+    #[test]
+    fn unavailable_ble_keeps_observations_without_claiming_broken_mdns_is_active() {
+        for (interfaces, mdns_error, observed, status) in [
+            (0, false, 0, "error"),
+            (2, true, 3, "warn"),
+            (2, false, 3, "warn"),
+        ] {
+            let mut discovery = sample_discovery();
+            discovery.interfaces = interfaces;
+            discovery.mdns_error = mdns_error;
+            discovery.mdns_ipv4 = 0;
+            discovery.mdns_ipv6 = 0;
+            discovery.ble_available = false;
+            discovery.ble_scan_mode = None;
+            discovery.ble_observed = observed;
+            discovery.ble_endpoints = usize::from(observed > 0);
+            let checks = build_checks(&DoctorInputs {
+                discovery: &discovery,
+                account: AccountCheckInput::Status {
+                    session_saved: true,
+                    device_ready: true,
+                },
+                daemon_exe_found: true,
+                daemon_phase: Some(Phase::Connected),
+                connected_devices: 1,
+                config_ok: true,
+                config_clipboard: false,
+                sharing_authorized: Ok(false),
+            });
+            let network = &checks[0];
+            assert_eq!(network.status, status);
+            assert!(network.summary.contains("BLE 扫描不可用"));
+            assert!(!network.summary.contains("继续使用 mDNS"));
+            assert_eq!(
+                network
+                    .summary
+                    .contains("BLE 已观测 3 台，其中 1 台提供同网端点"),
+                observed > 0
+            );
+        }
     }
 
     #[test]
