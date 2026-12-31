@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import type { DaemonAction } from "@/hooks/useDaemonStatus";
 import { HoldConfirmButton } from "@/components/motion/HoldConfirmButton";
 import { InkSwitch } from "@/components/motion/InkSwitch";
 import { OdometerNumber } from "@/components/motion/OdometerNumber";
@@ -30,10 +31,14 @@ interface AccountPageProps {
   autoStartDaemon: boolean;
   activeLoginAutoStart: boolean;
   onAutoStartDaemonChange: (enabled: boolean) => void;
+  starting: boolean;
   loginEvent: LoginProgressEvent | null;
   remainingSecs: number;
   isLoginInProgress: boolean;
   daemonRunning: boolean;
+  daemonUnknown: boolean;
+  daemonBusy: DaemonAction | null;
+  onStopDaemon: () => void;
   error: string | null;
   notice: string | null;
   onStartLogin: (autoStartDaemon: boolean) => void;
@@ -50,10 +55,14 @@ export function AccountPage({
   autoStartDaemon,
   activeLoginAutoStart,
   onAutoStartDaemonChange,
+  starting,
   loginEvent,
   remainingSecs,
   isLoginInProgress,
   daemonRunning,
+  daemonUnknown,
+  daemonBusy,
+  onStopDaemon,
   error,
   notice,
   onStartLogin,
@@ -62,6 +71,8 @@ export function AccountPage({
   onEnrollCert,
   onLogout,
 }: AccountPageProps) {
+  const needsDisconnect = daemonRunning || daemonUnknown;
+  const serviceBusy = needsDisconnect || daemonBusy !== null || busyAction !== null;
   const sessionSaved = Boolean(overview?.session_saved);
   const deviceReady = Boolean(overview?.device_ready);
 
@@ -75,8 +86,9 @@ export function AccountPage({
     ? ["请求码", "扫码", "证书", "启动"]
     : ["请求码", "扫码", "证书"];
 
+  const requesting = starting || loginEvent?.stage === "requesting";
   const activeLoginStep =
-    loginEvent?.stage === "requesting"
+    requesting
       ? 0
       : loginEvent?.stage === "qr_ready"
         ? 1
@@ -167,7 +179,7 @@ export function AccountPage({
                 size="sm"
                 icon={<KeyRound className="h-3.5 w-3.5" />}
                 onClick={onEnrollCert}
-                disabled={busyAction !== null || isLoginInProgress || daemonRunning}
+                disabled={serviceBusy || isLoginInProgress}
               >
                 {busyAction === "enroll" ? "申请中" : "刷新证书"}
               </Button>
@@ -192,9 +204,21 @@ export function AccountPage({
           subtitle="Rust 层直接生成二维码矩阵，请勿截图分享"
         />
 
-        {daemonRunning && !isLoginInProgress && (
-          <div className="mb-3 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
-            后台正在运行，如需重新扫码请先在「首页」停止后台。
+        {needsDisconnect && (
+          <div className="mb-3 flex items-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+            <span>
+              {daemonUnknown ? "连接状态未知。" : "设备互联正在运行。"}
+              扫码或刷新证书前请先断开连接。
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="shrink-0"
+              onClick={onStopDaemon}
+              disabled={daemonBusy !== null}
+            >
+              {daemonUnknown ? "尝试断开连接" : "断开连接"}
+            </Button>
           </div>
         )}
 
@@ -225,6 +249,7 @@ export function AccountPage({
                 variant="secondary"
                 size="sm"
                 icon={<RefreshCw className="h-3.5 w-3.5" />}
+                disabled={serviceBusy}
                 onClick={() => onStartLogin(autoStartDaemon)}
               >
                 刷新
@@ -239,19 +264,19 @@ export function AccountPage({
               </Button>
             </div>
           </div>
-        ) : loginEvent?.stage === "requesting" ||
+        ) : requesting ||
           loginEvent?.stage === "enrolling" ||
           loginEvent?.stage === "starting_daemon" ? (
           <div className="flex flex-col items-center gap-2.5 py-6 text-center">
             <Loader2 className="h-7 w-7 animate-spin text-blue-600 dark:text-blue-400" />
             <p className="text-xs font-medium text-[var(--mira-text)]">
-              {loginEvent.stage === "requesting"
+              {requesting
                 ? "正在请求登录二维码..."
-                : loginEvent.stage === "enrolling"
+                : loginEvent?.stage === "enrolling"
                   ? "扫码成功，正在签发本机证书..."
                   : "证书就绪，正在启动后台服务..."}
             </p>
-            {loginEvent.stage === "requesting" && (
+            {requesting && (
               <Button variant="ghost" size="sm" onClick={onCancelLogin}>
                 取消
               </Button>
@@ -274,7 +299,7 @@ export function AccountPage({
               className="w-full"
               icon={<QrCode className="h-4 w-4" />}
               onClick={() => onStartLogin(autoStartDaemon)}
-              disabled={daemonRunning || busyAction !== null}
+              disabled={serviceBusy || loading}
             >
               生成登录二维码
             </Button>

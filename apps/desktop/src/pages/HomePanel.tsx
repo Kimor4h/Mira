@@ -25,9 +25,8 @@ import { SlidingSegmented } from "@/components/motion/SlidingSegmented";
 import { AppIcon } from "@/components/ui/Icon";
 import type { DaemonAction } from "@/hooks/useDaemonStatus";
 import {
-  hasStaleActiveSharing,
-  isDaemonRestartDisabled,
-  isDaemonToggleDisabled,
+  isDaemonLaunchDisabled,
+  isSharingActive,
 } from "@/lib/daemonState";
 import {
   describeSyncActivity,
@@ -46,6 +45,10 @@ interface HomePanelProps {
   daemonUnknown: boolean;
   daemonBusy: DaemonAction | null;
   sessionSaved: boolean;
+  accountLoading: boolean;
+  staleSharingActive: boolean;
+  awaitingConfigStatus: boolean;
+  invalidTarget: boolean;
   deviceReady: boolean;
   config: ConfigDto;
   settingsLoading?: boolean;
@@ -55,7 +58,8 @@ interface HomePanelProps {
   scanning: boolean;
   animateDockPop: boolean;
   newlyConnectedKeys: ReadonlySet<string>;
-  onToggleDaemon: (start: boolean) => void;
+  onStartDaemon: () => void;
+  onStopDaemon: () => void;
   onRestartDaemon: () => void;
   onSwitchMode: (mode: "auto" | "named") => void;
   onQuickToggleSharing: (kind: SharingToggle, enabled: boolean) => void;
@@ -103,6 +107,10 @@ export function HomePanel({
   daemonUnknown,
   daemonBusy,
   sessionSaved,
+  accountLoading,
+  staleSharingActive,
+  awaitingConfigStatus,
+  invalidTarget,
   deviceReady,
   config,
   settingsLoading = false,
@@ -112,7 +120,8 @@ export function HomePanel({
   scanning,
   animateDockPop,
   newlyConnectedKeys,
-  onToggleDaemon,
+  onStartDaemon,
+  onStopDaemon,
   onRestartDaemon,
   onSwitchMode,
   onQuickToggleSharing,
@@ -122,6 +131,7 @@ export function HomePanel({
   onNavigate,
 }: HomePanelProps) {
   const running = Boolean(daemon?.pid) && !daemonUnknown;
+  const missingExe = !daemonUnknown && !running && daemon?.daemon_exe_found === false;
   const meta = phaseMeta(daemon?.state ?? "stopped");
   const mode: "auto" | "named" = config.name !== null ? "named" : "auto";
 
@@ -129,34 +139,34 @@ export function HomePanel({
   const connectedDevices = running ? (daemon?.devices ?? []).slice(0, 3) : [];
   const hasConnectedDevices = connectedDevices.length > 0;
 
-  function sharingToggle(kind: SharingToggle) {
-    const live = Boolean(running && daemon?.[kind]);
-    const configured = config.clipboard && config[kind];
+  function sharingState(kind: SharingToggle | "files") {
+    const live = Boolean(daemon?.pid && daemon[kind]);
+    const configured = config.clipboard && Boolean(config[kind]);
     const authorized = configured && sharingAuthorized;
     // An old daemon can still be sharing, or a saved grant can be waiting for credentials.
-    const active = live || authorized;
+    const active = isSharingActive(kind, daemon, config, sharingAuthorized);
+    const awaitingActivation = running && authorized && !live;
+    const staleFiles = staleSharingActive && kind === "files" && live && !config.files;
+    const pending = daemonUnknown || (configured && !sharingAuthorized) || staleFiles;
+    let status = active ? "已开启" : "已关闭";
+    if (daemonUnknown) status = "状态未知";
+    else if (staleFiles) status = "旧共享仍在运行";
+    else if (awaitingActivation || (awaitingConfigStatus && live && !configured)) status = "待生效";
+    else if (pending) status = "待授权";
     return {
       id: kind,
       active,
-      awaitingActivation: running && authorized && !live,
-      pending: daemonUnknown || (configured && !sharingAuthorized),
-      disabled: savingConfig || settingsLoading,
-      onClick: () => onQuickToggleSharing(kind, !active),
+      live,
+      awaitingActivation,
+      pending,
+      status,
+      disabled: kind !== "files" && (
+        savingConfig || settingsLoading || (!active && (daemonUnknown || accountLoading || invalidTarget))
+      ),
     };
   }
 
-  const staleSharingActive = hasStaleActiveSharing(
-    running ? daemon : null,
-    config,
-  );
-  const toggleDisabled = isDaemonToggleDisabled(running, daemon, daemonBusy);
-  const restartDisabled = isDaemonRestartDisabled(daemon, daemonBusy);
-
-  const liveDaemonFiles = Boolean(running && daemon?.files);
-  const filesOn =
-    liveDaemonFiles ||
-    Boolean(!running && config.clipboard && config.files && sharingAuthorized);
-
+  const hasPrivacyRisk = sharingShutdownUnconfirmed || staleSharingActive;
   const privacyWarning = sharingShutdownUnconfirmed
     ? "无法确认旧后台已停止共享，请手动停止后台或排查控制通道。"
     : staleSharingActive
@@ -165,41 +175,68 @@ export function HomePanel({
         ? "无法查询后台运行状态，当前共享开关状态可能未与后台同步。"
         : null;
 
+  // Reserve space for the emergency action when both optional rows are visible.
+  const compact = Boolean(privacyWarning && hasConnectedDevices && latestActivity);
+  const roomy = !privacyWarning && !latestActivity;
+  const spacing = compact ? "space-y-1.5" : roomy ? "space-y-4 pt-2" : "space-y-2.5";
+  const bubbleSize = compact ? "h-10 w-10" : "h-12 w-12";
+  const toolSize = roomy ? "h-13.5 w-13.5" : "h-11 w-11";
+  const clipboard = sharingState("clipboard");
+  const extensions = [
+    { ...sharingState("long_text"), label: "长文本", icon: FileText },
+    { ...sharingState("images"), label: "图片同步", icon: ImageIcon },
+    { ...sharingState("files"), label: "文件共享", icon: FolderOpen },
+  ];
+
+  function connectionSummary(header: boolean) {
+    if (accountLoading) return "正在读取账号状态…";
+    if (missingExe) return "未找到 mira 后台程序，无法自动连接";
+    if (!sessionSaved) return header ? "未登录 · 点击扫码授权" : "登录后启动 Mira 自动连接设备";
+    if (daemonUnknown) return header ? "连接状态未知 · 请检查控制通道" : "当前无法读取后台运行状态";
+    if (!daemon) return "正在检查连接状态…";
+    if (!running) return header ? "连接已暂停 · 点击下方立即连接" : "互联服务未运行，可手动重新连接";
+    if (header) return `${meta.label} · ${daemon.connected_devices ?? 0} 台在线`;
+    return daemon.configured_name
+      ? `目标设备「${daemon.configured_name}」· 自动保活中`
+      : "启动即自动连接 · 关窗保持在线";
+  }
+
+  function clipboardSummary() {
+    if (sharingShutdownUnconfirmed) return "旧后台停止共享尚未确认";
+    if (staleSharingActive) {
+      if (daemonUnknown) return "旧共享状态未知 · 请重试停止";
+      return daemon?.files && !config.files ? "文件共享 · 旧共享仍在运行" : "后台仍在使用旧共享配置";
+    }
+    if (daemonUnknown) return "同步状态未知 · 请检查控制通道";
+    if (awaitingConfigStatus) return "正在核验同步状态…";
+    if (accountLoading || settingsLoading) return "正在读取同步状态…";
+    if (clipboard.live && !sessionSaved) return "未登录 · 后台仍在同步剪贴板";
+    if (!sessionSaved) return "登录后可独立开启剪贴板同步";
+    if (clipboard.awaitingActivation) {
+      return extensions.some((item) => item.awaitingActivation)
+        ? "已开启 · 剪贴板和扩展项待生效"
+        : "已开启 · 等待后台生效";
+    }
+    if (extensions.some((item) => item.pending)) return "扩展项待授权 · 请按需开启";
+    if (extensions.some((item) => item.awaitingActivation)) return "已开启 · 部分扩展项待生效";
+    if (clipboard.pending && !clipboard.live) return "待授权 · 点击开关启用同步";
+    if (!clipboard.active) return running ? "已关闭 · 仅保持设备互联" : "已关闭";
+    if (!running) return "已开启 · 连接后生效";
+    const formats = ["短文本"];
+    if (daemon?.long_text) formats.push("长文本");
+    if (daemon?.images) formats.push("图片");
+    if (daemon?.files) formats.push("文件");
+    if (formats.length === 1) return "已开启 · 短文本双向同步";
+    return `已开启 · ${formats.join(" / ")}`;
+  }
+
   const quickActions = [
     {
-      ...sharingToggle("clipboard"),
-      label: "剪贴板",
-      icon: Clipboard,
-    },
-    {
-      ...sharingToggle("long_text"),
-      label: "长文本",
-      icon: FileText,
-    },
-    {
-      ...sharingToggle("images"),
-      label: "图片同步",
-      icon: ImageIcon,
-    },
-    {
-      id: "files",
-      label: "文件共享",
-      icon: FolderOpen,
-      active: filesOn,
-      pending:
-        Boolean(config.files && !sharingAuthorized) ||
-        (liveDaemonFiles && !config.files) ||
-        daemonUnknown,
-      disabled: false,
-      onClick: () => onNavigate("settings"),
-    },
-    {
       id: "account",
-      label: sessionSaved ? "账号证书" : "扫码登录",
+      label: accountLoading ? "账号读取中" : sessionSaved ? "账号证书" : "扫码登录",
       icon: sessionSaved ? ShieldCheck : QrCode,
       active: sessionSaved && deviceReady,
-      pending: !sessionSaved,
-      disabled: false,
+      pending: !accountLoading && !sessionSaved,
       onClick: () => onNavigate("account"),
     },
     {
@@ -208,7 +245,6 @@ export function HomePanel({
       icon: Radar,
       active: scanning,
       pending: false,
-      disabled: false,
       spin: scanning,
       onClick: () => {
         onScan();
@@ -221,7 +257,6 @@ export function HomePanel({
       icon: Activity,
       active: false,
       pending: false,
-      disabled: false,
       onClick: () => onNavigate("doctor"),
     },
     {
@@ -230,13 +265,12 @@ export function HomePanel({
       icon: Settings,
       active: false,
       pending: Boolean(daemon?.sharing_pending),
-      disabled: false,
       onClick: () => onNavigate("settings"),
     },
   ];
 
   return (
-    <div className="space-y-3.5 pt-0.5">
+    <div className={spacing}>
       {/* Row 1: HyperOS-style Identity Header */}
       <div className="flex items-center justify-between gap-3 px-0.5">
         <button
@@ -270,13 +304,7 @@ export function HomePanel({
               />
             </div>
             <p className="mt-0.5 truncate text-xs text-[var(--mira-text-muted)]">
-              {!sessionSaved
-                ? "未登录 · 点击扫码授权"
-                : daemonUnknown
-                  ? "后台状态未知 · 请检查控制通道"
-                  : running
-                    ? `${meta.label} · ${daemon?.connected_devices ?? 0} 台在线`
-                    : "后台未运行 · 点击下方开启"}
+              {connectionSummary(true)}
             </p>
           </div>
         </button>
@@ -294,57 +322,67 @@ export function HomePanel({
 
       {/* Privacy / Daemon-Unknown Warning Banner */}
       {privacyWarning && (
-        <div className="flex items-start gap-2 rounded-2xl border border-amber-500/30 bg-amber-500/12 px-3 py-2 text-[11px] leading-snug text-amber-800 dark:text-amber-200">
-          <AppIcon icon={AlertTriangle} className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+        <div role="alert" className="flex items-center gap-2 rounded-2xl border border-amber-500/30 bg-amber-500/12 px-3 py-1.5 text-[11px] leading-snug text-amber-800 dark:text-amber-200">
+          <AppIcon icon={AlertTriangle} className="h-3.5 w-3.5 shrink-0" />
           <span>{privacyWarning}</span>
+          {hasPrivacyRisk && (
+            <button
+              type="button"
+              disabled={daemonBusy !== null}
+              onClick={onStopDaemon}
+              className="mira-pressable shrink-0 cursor-pointer rounded-full bg-amber-800 px-2.5 py-1.5 font-medium text-white disabled:opacity-50 dark:bg-amber-200 dark:text-amber-950"
+            >
+              {daemonUnknown ? "重试停止后台" : "停止后台"}
+            </button>
+          )}
         </div>
       )}
 
       {/* Row 2: Pill Control Card (mirrors HyperOS Performance Mode card) */}
-      <section className="mira-surface rounded-[22px] p-3.5">
-        <div className="mb-3 flex items-center justify-between gap-2 px-0.5">
+      <section className={`mira-surface rounded-[22px] px-3.5 ${compact ? "py-2" : "py-3.5"}`}>
+        <div className="mb-2.5 flex items-center justify-between gap-2 px-0.5">
           <div className="min-w-0">
             <div className="text-[13px] font-semibold text-[var(--mira-text)]">
-              跨设备互联模式
+              跨设备互联
             </div>
             <div className="mt-0.5 truncate text-[11px] text-[var(--mira-text-muted)]">
-              {daemonUnknown
-                ? "当前无法读取后台运行状态"
-                : running
-                  ? daemon?.configured_name
-                    ? `已限定「${daemon.configured_name}」`
-                    : "后台保活运行中"
-                  : "开启后关窗仍保持后台连接"}
+              {connectionSummary(false)}
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {running && (
-              <button
-                type="button"
-                title={
-                  daemon?.daemon_exe_found === false
-                    ? "未找到 mira 后台程序，无法重启"
-                    : "重启后台"
-                }
-                aria-label="重启后台"
-                disabled={restartDisabled}
-                onClick={onRestartDaemon}
-                className="mira-pressable flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--mira-text-muted)] hover:bg-black/6 hover:text-[var(--mira-text)] disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-white/10"
-              >
-                <AppIcon
-                  icon={RotateCw}
-                  className={`h-3.5 w-3.5 ${daemonBusy === "restart" ? "animate-spin" : ""}`}
-                />
-              </button>
-            )}
-            <InkSwitch
-              checked={running}
-              disabled={toggleDisabled}
-              onChange={onToggleDaemon}
-              label="开关 Mira 后台服务"
-            />
-          </div>
+          {accountLoading ? null : !sessionSaved ? (
+            <button
+              type="button"
+              onClick={() => onNavigate("account")}
+              className="mira-pressable shrink-0 cursor-pointer rounded-full bg-blue-500/10 px-3 py-2 text-xs font-medium text-blue-600 dark:text-blue-300"
+            >
+              去登录
+            </button>
+          ) : running ? (
+            <button
+              type="button"
+              title={daemon?.daemon_exe_found === false ? "未找到 mira 后台程序" : "重新连接"}
+              aria-label="重新连接"
+              disabled={savingConfig || isDaemonLaunchDisabled(daemon, daemonBusy)}
+              onClick={onRestartDaemon}
+              className="mira-pressable flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-blue-500/10 text-blue-600 hover:bg-blue-500/20 disabled:cursor-not-allowed disabled:opacity-40 dark:text-blue-300"
+            >
+              <AppIcon
+                icon={RotateCw}
+                className={`h-4 w-4 ${daemonBusy === "restart" ? "animate-spin" : ""}`}
+              />
+            </button>
+          ) : daemon && !daemonUnknown && (
+            <button
+              type="button"
+              title={daemon?.daemon_exe_found === false ? "未找到 mira 后台程序" : undefined}
+              disabled={savingConfig || isDaemonLaunchDisabled(daemon, daemonBusy)}
+              onClick={onStartDaemon}
+              className="mira-pressable shrink-0 cursor-pointer rounded-full bg-blue-600 px-3 py-2 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-40 dark:bg-blue-500"
+            >
+              立即连接
+            </button>
+          )}
         </div>
 
         <SlidingSegmented
@@ -360,14 +398,14 @@ export function HomePanel({
 
       {/* Row 3: Jelly-Pop Connected Device Dock (completely hidden when 0 devices connected) */}
       <div
-        className="mira-dock-shell"
+        className="mira-dock-shell data-[open=false]:mb-0!"
         data-open={hasConnectedDevices ? "true" : "false"}
         aria-hidden={!hasConnectedDevices}
       >
         <div className="overflow-hidden">
           {hasConnectedDevices && (
             <section
-              className={`${animateDockPop ? "mira-jelly-in " : ""}mira-surface rounded-[22px] px-3.5 py-3`}
+              className={`${animateDockPop ? "mira-jelly-in " : ""}mira-surface rounded-[22px] px-3.5 ${compact ? "py-1.5" : "py-2"}`}
             >
               <div className="flex items-center justify-center gap-4">
                 {connectedDevices.map((device, idx) => {
@@ -384,7 +422,7 @@ export function HomePanel({
                       }
                       className={`${popBubble ? "mira-jelly-bubble " : ""}mira-pressable group flex cursor-pointer flex-col items-center gap-1`}
                     >
-                      <div className="relative flex h-12 w-12 items-center justify-center rounded-full bg-blue-500/12 ring-2 ring-emerald-500/50 transition-colors dark:bg-blue-500/18">
+                      <div className={`relative flex ${bubbleSize} items-center justify-center rounded-full bg-blue-500/12 ring-2 ring-emerald-500/50 transition-colors dark:bg-blue-500/18`}>
                         <DeviceBubbleIcon device={device} />
                         <span className="absolute right-0.5 bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--mira-surface)] bg-emerald-500" />
                       </div>
@@ -406,7 +444,7 @@ export function HomePanel({
                   }
                   className={`${animateDockPop ? "mira-jelly-bubble " : ""}mira-pressable group flex cursor-pointer flex-col items-center gap-1`}
                 >
-                  <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--mira-surface-subtle)] text-[var(--mira-text-secondary)] group-hover:bg-black/6 dark:group-hover:bg-white/10">
+                  <div className={`flex ${bubbleSize} items-center justify-center rounded-full bg-[var(--mira-surface-subtle)] text-[var(--mira-text-secondary)] group-hover:bg-black/6 dark:group-hover:bg-white/10`}>
                     <AppIcon icon={MoreHorizontal} className="h-5 w-5" />
                   </div>
                   <span className="text-[10px] text-[var(--mira-text-muted)] group-hover:text-[var(--mira-text)]">
@@ -431,7 +469,7 @@ export function HomePanel({
           Boolean(config.files) &&
           Boolean(onOpenFilesFolder);
         return (
-          <div className="mira-surface flex items-center justify-between gap-2 rounded-2xl px-3 py-2 text-[11px]">
+          <div className="mira-surface flex items-center justify-between gap-2 rounded-2xl px-3 py-1.5 text-[11px]">
             <div className="flex min-w-0 items-center gap-2">
               <span
                 className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${
@@ -467,19 +505,66 @@ export function HomePanel({
         );
       })()}
 
-      {/* Row 4: 4-Column Circular Quick-Action Grid (mirrors HyperOS icon grid) */}
-      <div className="grid grid-cols-4 gap-x-2 gap-y-3.5 pt-1">
+      <section className="mira-surface rounded-[22px] p-3.5" aria-labelledby="clipboard-title">
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-500/10 text-blue-600 dark:text-blue-400">
+            <AppIcon icon={Clipboard} className="h-5 w-5" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 id="clipboard-title" className="text-[13px] font-semibold">
+              剪贴板内容同步
+            </h2>
+            <p id="clipboard-summary" className="mt-0.5 truncate text-[11px] text-[var(--mira-text-muted)]" aria-live="polite">
+              {clipboardSummary()}
+            </p>
+          </div>
+          <InkSwitch
+            checked={clipboard.active}
+            disabled={clipboard.disabled}
+            onChange={(checked) => onQuickToggleSharing("clipboard", checked)}
+            label="开关剪贴板内容同步"
+            describedBy="clipboard-summary"
+          />
+        </div>
+        <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+          {extensions.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              aria-pressed={item.id === "files" ? undefined : item.active}
+              aria-description={item.status}
+              title={`${item.label} · ${item.status}`}
+              disabled={item.disabled}
+              onClick={() => {
+                if (item.id === "files") onNavigate("settings");
+                else onQuickToggleSharing(item.id, !item.active);
+              }}
+              className={`mira-pressable flex h-8 cursor-pointer items-center justify-center gap-1 rounded-full text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                item.active
+                  ? "bg-blue-600 text-white dark:bg-blue-500"
+                  : "bg-[var(--mira-surface-subtle)] text-[var(--mira-text-secondary)] hover:bg-blue-500/10"
+              }`}
+            >
+              <AppIcon icon={item.icon} className="h-3.5 w-3.5" />
+              {item.label}
+              {(item.pending || item.awaitingActivation) && (
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+              )}
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <div className="grid grid-cols-4 gap-x-2">
         {quickActions.map((item) => (
           <button
             key={item.id}
             type="button"
-            aria-pressed={"awaitingActivation" in item ? item.active : undefined}
-            disabled={item.disabled}
             onClick={item.onClick}
-            className="mira-pressable group flex cursor-pointer flex-col items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-60"
+            className="mira-pressable group flex cursor-pointer flex-col items-center gap-1.5"
           >
             <div
-              className={`relative flex h-13.5 w-13.5 items-center justify-center rounded-full transition-all duration-200 ${
+              className={`relative flex ${toolSize} items-center justify-center rounded-full transition-all duration-200 ${
                 item.active
                   ? "bg-blue-600 text-white shadow-[0_8px_20px_-8px_rgba(37,99,235,0.75)] dark:bg-blue-500"
                   : "mira-tile text-[var(--mira-text-secondary)] group-hover:text-[var(--mira-text)]"
@@ -495,11 +580,6 @@ export function HomePanel({
             </div>
             <span className="text-[11px] font-medium text-[var(--mira-text-secondary)] group-hover:text-[var(--mira-text)]">
               {item.label}
-              {"awaitingActivation" in item && item.awaitingActivation && (
-                <span className="block text-amber-700 dark:text-amber-300">
-                  待生效
-                </span>
-              )}
             </span>
           </button>
         ))}

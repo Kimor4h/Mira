@@ -1,7 +1,8 @@
 //! Dynamic system tray integration and single wakeable monitor for live status & in-app toast feedback.
 use crate::{
-    commands, daemon_exe,
+    commands,
     dto::{SyncActivityDto, SyncActivityEventDto, TrayFeedbackDto},
+    error::{CommandError, CommandResult},
     notify,
     state::AppState,
 };
@@ -35,16 +36,71 @@ struct TrayControls {
     open_files_dir: MenuItem<Wry>,
     toggle_notifications: MenuItem<Wry>,
     last_visual: Option<TrayVisualState>,
+    intent: TrayIntent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TrayVisualState {
     tooltip: String,
     header_text: String,
+    config_revision: Option<String>,
+    status_known: bool,
     daemon_running: bool,
     clipboard_active: bool,
     files_configured: bool,
     notifications_enabled: bool,
+}
+
+#[derive(Clone)]
+struct TrayIntent {
+    config_revision: Option<String>,
+    clipboard_target: bool,
+    daemon_target: bool,
+    status_known: bool,
+}
+
+impl TrayIntent {
+    fn from_visual(visual: &TrayVisualState) -> Self {
+        Self {
+            config_revision: visual.config_revision.clone(),
+            clipboard_target: !visual.clipboard_active,
+            daemon_target: !visual.daemon_running,
+            status_known: visual.status_known,
+        }
+    }
+
+    fn clipboard_action(&self) -> CommandResult<bool> {
+        if self.clipboard_target && !self.status_known {
+            return Err(CommandError::new(
+                "ipc_unknown",
+                "连接状态未知，请恢复控制通道后再开启同步",
+            ));
+        }
+        Ok(self.clipboard_target)
+    }
+}
+
+fn displayed_intent() -> Option<TrayIntent> {
+    let controls = TRAY_CONTROLS
+        .get()?
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Some(controls.intent.clone())
+}
+
+/// The menu fixes the direction. A fresh IPC probe may only veto or skip it.
+pub(crate) fn clipboard_change_needed(
+    target: bool,
+    known: bool,
+    active: bool,
+) -> CommandResult<bool> {
+    if target && !known {
+        return Err(CommandError::new(
+            "ipc_unknown",
+            "连接状态未知，请恢复控制通道后再开启同步",
+        ));
+    }
+    Ok(!known || target != active)
 }
 
 static TRAY_CONTROLS: OnceLock<Mutex<TrayControls>> = OnceLock::new();
@@ -128,7 +184,11 @@ fn phase_summary(status: &Status) -> String {
 /// Aligns tray clipboard active state with HomePanel: active when either the live daemon
 /// reports clipboard sharing enabled OR local config has clipboard enabled & authorized
 /// (e.g. while daemon is still starting or waiting for credentials).
-fn is_clipboard_active(status: Option<&Status>, config: &Config, sharing_authorized: bool) -> bool {
+pub(crate) fn is_clipboard_active(
+    status: Option<&Status>,
+    config: &Config,
+    sharing_authorized: bool,
+) -> bool {
     let live = status.is_some_and(|st| st.pid.is_some() && st.clipboard);
     let authorized = config.clipboard && sharing_authorized;
     live || authorized
@@ -146,10 +206,13 @@ fn compute_visual_state(
     };
     let clipboard_active = is_clipboard_active(status, config, sharing_authorized);
 
-    let clip_suffix = if clipboard_active {
-        " · 剪贴板已开"
-    } else {
-        ""
+    let authorized = config.clipboard && sharing_authorized;
+    let clip_suffix = match status {
+        Some(st) if daemon_running && st.clipboard => " · 剪贴板已开",
+        Some(_) if daemon_running && authorized => " · 剪贴板待生效",
+        Some(_) if authorized => " · 剪贴板已授权",
+        None if authorized => " · 剪贴板状态未知",
+        _ => "",
     };
     let header_text = format!("{summary}{clip_suffix}");
     let tooltip = format!("Mira · {header_text}");
@@ -158,10 +221,20 @@ fn compute_visual_state(
     TrayVisualState {
         tooltip,
         header_text,
+        config_revision: config.revision(sharing_authorized).ok(),
+        status_known: status.is_some(),
         daemon_running,
         clipboard_active,
         files_configured,
         notifications_enabled,
+    }
+}
+
+fn connection_label(running: bool) -> &'static str {
+    if running {
+        "断开后台连接"
+    } else {
+        "立即连接设备"
     }
 }
 
@@ -175,18 +248,25 @@ fn apply_visual_state(app: &AppHandle, visual: TrayVisualState) {
     }
 
     let _ = controls.status_header.set_text(&visual.header_text);
-    let _ = controls.toggle_daemon.set_text(if visual.daemon_running {
-        "停止后台服务"
+    let clipboard_label = if visual.clipboard_active {
+        "关闭剪贴板同步"
     } else {
-        "启动后台服务"
-    });
-    let _ = controls
-        .toggle_clipboard
-        .set_text(if visual.clipboard_active {
-            "关闭剪贴板同步"
-        } else {
-            "开启剪贴板同步"
-        });
+        "开启剪贴板同步"
+    };
+    let daemon_updated = controls
+        .toggle_daemon
+        .set_text(connection_label(visual.daemon_running))
+        .is_ok();
+    let clipboard_updated = controls.toggle_clipboard.set_text(clipboard_label).is_ok();
+    let intent = TrayIntent::from_visual(&visual);
+    if daemon_updated {
+        controls.intent.daemon_target = intent.daemon_target;
+    }
+    if clipboard_updated {
+        controls.intent.clipboard_target = intent.clipboard_target;
+        controls.intent.config_revision = intent.config_revision;
+        controls.intent.status_known = intent.status_known;
+    }
     let _ = controls.open_files_dir.set_enabled(visual.files_configured);
     let _ = controls
         .toggle_notifications
@@ -199,7 +279,7 @@ fn apply_visual_state(app: &AppHandle, visual: TrayVisualState) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some(&visual.tooltip));
     }
-    controls.last_visual = Some(visual);
+    controls.last_visual = (daemon_updated && clipboard_updated).then_some(visual);
 }
 
 /// Wakes the single tray monitor thread so tooltip and menu items update promptly without
@@ -208,6 +288,14 @@ pub fn refresh_now(_app: &AppHandle) {
     if let Some(tx) = MONITOR_WAKE.get() {
         let _ = tx.try_send(());
     }
+}
+
+fn tray_config() -> std::io::Result<(Config, bool)> {
+    let path = control::config_path()?;
+    let _read = control::ConfigReadLock::acquire(&path)?;
+    let config = Config::load(&path)?;
+    let authorized = control::is_config_authorized(&config)?;
+    Ok((config, authorized))
 }
 
 /// Starts a single wakeable background monitor thread that keeps the dynamic tray synchronized
@@ -224,17 +312,23 @@ pub fn start_monitor(app: AppHandle) {
             let mut monitor = notify::ActivityMonitor::default();
             loop {
                 let status = control::status().ok();
-                let config = Config::load_default().unwrap_or_default();
-                let sharing_authorized = control::is_config_authorized(&config).unwrap_or(false);
+                let snapshot = tray_config();
+                let config_known = snapshot.is_ok();
+                let (config, sharing_authorized) = snapshot.unwrap_or_default();
                 let notifications_enabled = app.state::<AppState>().notifications_enabled();
 
-                let visual = compute_visual_state(
+                let mut visual = compute_visual_state(
                     status.as_ref(),
                     &config,
                     sharing_authorized,
                     notifications_enabled,
                 );
-                apply_visual_state(&app, visual);
+                if !config_known {
+                    visual.config_revision = None;
+                }
+                // Publish labels and their click targets together on the menu event thread.
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || apply_visual_state(&handle, visual));
 
                 if let Some(st) = status.as_ref() {
                     for activity in monitor.observe(st) {
@@ -267,12 +361,17 @@ pub fn setup(app: &App) -> tauri::Result<()> {
     )?;
     let show = MenuItem::with_id(app, "show", "显示 Mira 主窗口", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let toggle_daemon =
-        MenuItem::with_id(app, "toggle_daemon", "启动后台服务", true, None::<&str>)?;
     let toggle_clipboard = MenuItem::with_id(
         app,
         "toggle_clipboard",
         "开启剪贴板同步",
+        true,
+        None::<&str>,
+    )?;
+    let toggle_daemon = MenuItem::with_id(
+        app,
+        "toggle_daemon",
+        connection_label(false),
         true,
         None::<&str>,
     )?;
@@ -306,8 +405,8 @@ pub fn setup(app: &App) -> tauri::Result<()> {
             &status_header,
             &show,
             &sep1,
-            &toggle_daemon,
             &toggle_clipboard,
+            &toggle_daemon,
             &open_files_dir,
             &toggle_notifications,
             &sep2,
@@ -323,6 +422,12 @@ pub fn setup(app: &App) -> tauri::Result<()> {
         open_files_dir,
         toggle_notifications,
         last_visual: None,
+        intent: TrayIntent {
+            config_revision: None,
+            clipboard_target: true,
+            daemon_target: true,
+            status_known: false,
+        },
     }));
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -332,70 +437,72 @@ pub fn setup(app: &App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
             "toggle_daemon" => {
-                let Some(guard) = ActionGuard::try_acquire() else {
+                let Some(intent) = displayed_intent() else {
                     return;
                 };
+                // A disconnect must reach the stop generation even during a tray
+                // consent change. The lifecycle lock serializes the IPC operation.
+                let guard = ActionGuard::try_acquire();
+                if guard.is_none() && intent.daemon_target {
+                    return;
+                }
+                let state = app.state::<AppState>();
+                let stop_gen = state.stop_generation();
+                if intent.daemon_target {
+                    state.invalidate_auto_connect();
+                } else {
+                    state.record_manual_stop();
+                }
                 let handle = app.clone();
                 thread::spawn(move || {
                     let _guard = guard;
-                    let running = control::status().map(|s| s.pid.is_some()).unwrap_or(false);
-                    if running {
-                        if let Err(error) = control::stop() {
-                            eprintln!("mira-desktop: tray stop_daemon failed: {error}");
-                            emit_tray_feedback(
-                                &handle,
-                                "error",
-                                "停止后台服务失败",
-                                error.to_string(),
-                                false,
-                            );
+                    let state = handle.state::<AppState>();
+                    let result = if intent.daemon_target {
+                        commands::daemon::launch(&state, stop_gen, false)
+                    } else {
+                        let _lifecycle = state.lock_lifecycle();
+                        match control::status() {
+                            Ok(status) if status.pid.is_none() => Ok(status),
+                            _ => control::stop().map_err(CommandError::from),
                         }
-                    } else if !handle
-                        .state::<AppState>()
-                        .cancel_and_wait_login_idle(Duration::from_secs(6))
-                    {
+                    };
+                    if let Err(error) = result {
                         emit_tray_feedback(
                             &handle,
-                            "info",
-                            "正在退出扫码登录",
-                            "扫码登录正在取消并释放网络请求，请稍后再试。",
+                            "error",
+                            if intent.daemon_target {
+                                "连接设备失败"
+                            } else {
+                                "断开后台连接失败"
+                            },
+                            error.message,
                             false,
                         );
-                    } else {
-                        match daemon_exe::resolve().and_then(|exe| control::start_with(&exe)) {
-                            Ok(_) => {}
-                            Err(error) => {
-                                eprintln!("mira-desktop: tray start_daemon failed: {error}");
-                                emit_tray_feedback(
-                                    &handle,
-                                    "error",
-                                    "启动后台服务失败",
-                                    error.to_string(),
-                                    false,
-                                );
-                            }
-                        }
                     }
                     let _ = handle.emit(STATE_CHANGED_EVENT, ());
                     refresh_now(&handle);
                 });
             }
             "toggle_clipboard" => {
+                let Some(intent) = displayed_intent() else {
+                    return;
+                };
                 let Some(guard) = ActionGuard::try_acquire() else {
                     return;
                 };
+                let target = intent.clipboard_target;
                 let handle = app.clone();
                 thread::spawn(move || {
                     let _guard = guard;
-                    let status = control::status().ok();
-                    let config = Config::load_default().unwrap_or_default();
-                    let sharing_authorized =
-                        control::is_config_authorized(&config).unwrap_or(false);
-                    let current_active =
-                        is_clipboard_active(status.as_ref(), &config, sharing_authorized);
-                    let target = !current_active;
-
-                    match commands::config::toggle_clipboard_from_tray(&handle, target) {
+                    // The transaction checks the live target again under both locks.
+                    let result = intent.clipboard_action().and_then(|enabled| {
+                        commands::config::toggle_clipboard_from_tray(
+                            &handle,
+                            enabled,
+                            intent.config_revision,
+                        )
+                    });
+                    match result {
                         Ok(result) => {
                             if result.sharing_shutdown_unconfirmed {
                                 emit_tray_feedback(
@@ -484,12 +591,13 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                 app.exit(0);
             }
             "quit_all" => {
+                app.state::<AppState>().record_manual_stop();
                 let handle = app.clone();
                 thread::spawn(move || {
                     let _ = handle
                         .state::<AppState>()
                         .cancel_and_wait_login_idle(Duration::from_secs(2));
-                    if let Err(error) = control::stop() {
+                    if let Err(error) = commands::daemon::stop(&handle.state::<AppState>()) {
                         eprintln!("mira-desktop: failed to stop daemon during quit_all: {error}");
                     }
                     handle.exit(0);
@@ -522,11 +630,56 @@ mod tests {
     use mira::Device;
 
     #[test]
+    fn displayed_targets_do_not_flip_when_live_state_changes() {
+        let running = Status {
+            pid: Some(9),
+            clipboard: true,
+            ..Status::stopped()
+        };
+        let config = Config::default();
+        let close =
+            TrayIntent::from_visual(&compute_visual_state(Some(&running), &config, false, true));
+        assert!(!close.daemon_target);
+        let target = close.clipboard_action().unwrap();
+        assert!(!target);
+        assert!(!clipboard_change_needed(target, true, false).unwrap());
+        assert!(clipboard_change_needed(target, false, false).unwrap());
+
+        let open = TrayIntent::from_visual(&compute_visual_state(
+            Some(&Status::stopped()),
+            &config,
+            false,
+            true,
+        ));
+        assert!(open.daemon_target);
+        assert_eq!(open.config_revision, Some(config.revision(false).unwrap()));
+        let target = open.clipboard_action().unwrap();
+        assert!(target);
+        assert!(!clipboard_change_needed(target, true, true).unwrap());
+        assert!(clipboard_change_needed(target, false, false).is_err());
+    }
+
+    #[test]
+    fn unknown_display_allows_only_revocation_even_if_ipc_recovers_before_click() {
+        let config = Config {
+            clipboard: true,
+            ..Config::default()
+        };
+        let open = TrayIntent::from_visual(&compute_visual_state(None, &config, false, true));
+        let close = TrayIntent::from_visual(&compute_visual_state(None, &config, true, true));
+        assert_eq!(close.config_revision, Some(config.revision(true).unwrap()));
+        assert_ne!(open.config_revision, close.config_revision);
+        assert!(open.clipboard_action().is_err());
+        assert!(!close.clipboard_action().unwrap());
+    }
+
+    #[test]
     fn tray_visual_state_reflects_connected_devices_and_clipboard() {
         let mut status = Status::stopped();
         let config = Config::default();
         let stopped = compute_visual_state(Some(&status), &config, false, true);
         assert!(!stopped.daemon_running);
+        assert_eq!(connection_label(stopped.daemon_running), "立即连接设备");
         assert_eq!(stopped.header_text, "后台未运行");
         assert!(!stopped.clipboard_active);
 
@@ -540,6 +693,7 @@ mod tests {
         });
         let connected = compute_visual_state(Some(&status), &config, false, false);
         assert!(connected.daemon_running);
+        assert_eq!(connection_label(connected.daemon_running), "断开后台连接");
         assert!(connected.clipboard_active);
         assert!(!connected.notifications_enabled);
         assert_eq!(connected.header_text, "已连接 · Xiaomi 15 Pro · 剪贴板已开");
@@ -564,9 +718,18 @@ mod tests {
         let waiting = compute_visual_state(Some(&status), &config, true, true);
         assert!(waiting.daemon_running);
         assert!(waiting.clipboard_active);
-        assert_eq!(waiting.header_text, "等待账号凭据就绪 · 剪贴板已开");
+        assert_eq!(waiting.header_text, "等待账号凭据就绪 · 剪贴板待生效");
+
+        let stopped = compute_visual_state(Some(&Status::stopped()), &config, true, true);
+        assert!(stopped.clipboard_active);
+        assert_eq!(stopped.header_text, "后台未运行 · 剪贴板已授权");
+
+        let unknown = compute_visual_state(None, &config, true, true);
+        assert!(unknown.clipboard_active);
+        assert_eq!(unknown.header_text, "后台状态未知 · 剪贴板状态未知");
 
         let unauthorized = compute_visual_state(Some(&status), &config, false, true);
         assert!(!unauthorized.clipboard_active);
+        assert_eq!(unauthorized.header_text, "等待账号凭据就绪");
     }
 }

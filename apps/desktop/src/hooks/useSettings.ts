@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { shouldClearShutdownUnconfirmed } from "@/lib/daemonState";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isDaemonStateUnknown, shouldClearShutdownUnconfirmed } from "@/lib/daemonState";
 import { extractErrorMessage, isTauriRuntime } from "@/services/bridge";
 import { configService } from "@/services/config";
 import type {
@@ -18,7 +18,54 @@ const DEFAULT_DRAFT: ConfigDto = {
   files: null,
 };
 
+export type SharingPatch = Partial<
+  Pick<ConfigDto, "clipboard" | "long_text" | "images" | "files">
+>;
+
+function sharingChange(snapshot: SettingsSnapshotDto, patch: SharingPatch) {
+  const { config, sharing_authorized: authorized } = snapshot;
+  const enabling = Boolean(patch.clipboard || patch.long_text || patch.images || patch.files);
+  const next = { ...config };
+  // An old scope is not consent from this account. Add only the requested grant.
+  if (enabling && !authorized) {
+    next.long_text = false;
+    next.images = false;
+    next.files = null;
+  }
+  Object.assign(next, patch);
+  if (enabling) next.clipboard = true;
+  if (!next.clipboard) {
+    next.long_text = false;
+    next.images = false;
+    next.files = null;
+  }
+
+  let mode: SaveMode = "save_only";
+  if (enabling) {
+    mode = "explicit_consent";
+  } else if (next.clipboard && authorized && (
+    (config.long_text && !next.long_text) ||
+    (config.images && !next.images) ||
+    (config.files !== null && next.files === null)
+  )) {
+    mode = "shrink_consent";
+  }
+  return { next, mode };
+}
+
+interface LoadOptions {
+  preserveError?: boolean;
+  preserveConnectionDraft?: boolean;
+}
+
+interface PendingReload {
+  opts: LoadOptions;
+  resolvers: Array<(snapshot: SettingsSnapshotDto | null) => void>;
+}
+
 interface UseSettingsOptions {
+  daemon: DaemonSnapshot | null;
+  ipcUnknown: boolean;
   onApplied?: () => void;
   onNotify?: (
     tone: "success" | "error" | "info",
@@ -27,7 +74,7 @@ interface UseSettingsOptions {
   ) => void;
 }
 
-export function useSettings(options: UseSettingsOptions = {}) {
+export function useSettings(options: UseSettingsOptions) {
   const { onApplied, onNotify } = options;
   const [snapshot, setSnapshot] = useState<SettingsSnapshotDto | null>(null);
   const [draft, setDraft] = useState<ConfigDto>(DEFAULT_DRAFT);
@@ -40,27 +87,53 @@ export function useSettings(options: UseSettingsOptions = {}) {
   const [error, setError] = useState<string | null>(null);
   const latestConfigRef = useRef<ConfigDto>(DEFAULT_DRAFT);
   const snapshotRef = useRef<SettingsSnapshotDto | null>(null);
+  const configGeneration = useRef(0);
+  const saveInFlightRef = useRef(false);
+  const pendingReloadRef = useRef<PendingReload | null>(null);
   const pickingFolderRef = useRef(false);
+  const daemonUnknown = isDaemonStateUnknown(
+    options.daemon,
+    options.ipcUnknown,
+    snapshot?.daemon_state,
+  );
+  const invalidTarget = draft.name !== null && draft.name.trim().length === 0;
+  const hasUnsavedTargetChange = invalidTarget || Boolean(
+    snapshot && (draft.name?.trim() || "") !== (snapshot.config.name?.trim() || ""),
+  );
+  // A native directory picker can stay open across polls, edits and tray reloads.
+  const guard = useRef({ daemonUnknown, hasUnsavedTargetChange, loading, saving });
+  useLayoutEffect(() => {
+    guard.current = { daemonUnknown, hasUnsavedTargetChange, loading, saving };
+  }, [daemonUnknown, hasUnsavedTargetChange, loading, saving]);
 
   const load = useCallback(
-    async (opts?: {
-      preserveError?: boolean;
-      preserveConnectionDraft?: boolean;
-    }) => {
+    async (opts?: LoadOptions) => {
       if (!isTauriRuntime()) {
         setLoading(false);
         return null;
       }
+      if (saveInFlightRef.current) {
+        // Share one post-save read without superseding the write in progress.
+        return new Promise<SettingsSnapshotDto | null>((resolve) => {
+          const pending = pendingReloadRef.current ??= { opts: {}, resolvers: [] };
+          pending.opts.preserveError ||= opts?.preserveError;
+          pending.opts.preserveConnectionDraft ||= opts?.preserveConnectionDraft;
+          pending.resolvers.push(resolve);
+        });
+      }
+      const generation = ++configGeneration.current;
       setLoading(true);
       if (!opts?.preserveError) {
         setError(null);
       }
       try {
         const next = await configService.load();
+        if (generation !== configGeneration.current) return null;
+        const preserveDraft = opts?.preserveConnectionDraft && snapshotRef.current !== null;
         snapshotRef.current = next;
         setSnapshot(next);
         setDraft((prev) =>
-          opts?.preserveConnectionDraft
+          preserveDraft
             ? {
                 ...next.config,
                 name: prev.name,
@@ -69,17 +142,14 @@ export function useSettings(options: UseSettingsOptions = {}) {
             : next.config,
         );
         latestConfigRef.current = next.config;
-        if (next.daemon_state === "stopped") {
-          setSharingShutdownUnconfirmed(false);
-        }
         return next;
       } catch (err) {
-        if (!opts?.preserveError) {
+        if (generation === configGeneration.current && !opts?.preserveError) {
           setError(extractErrorMessage(err));
         }
         return null;
       } finally {
-        setLoading(false);
+        if (generation === configGeneration.current) setLoading(false);
       }
     },
     [],
@@ -151,6 +221,11 @@ export function useSettings(options: UseSettingsOptions = {}) {
       expectedRevisionOverride?: string,
       preserveConnectionDraft = false,
     ) => {
+      if (saveInFlightRef.current) return false;
+      saveInFlightRef.current = true;
+      configGeneration.current += 1;
+      let saveFailed = false;
+      setLoading(false);
       setSaving(true);
       setError(null);
       try {
@@ -162,6 +237,7 @@ export function useSettings(options: UseSettingsOptions = {}) {
           mode,
           restart_daemon: restartDaemon,
         });
+        if (result.sharing_shutdown_unconfirmed) setSharingShutdownUnconfirmed(true);
         snapshotRef.current = result.settings;
         setSnapshot(result.settings);
         setDraft((prev) =>
@@ -174,8 +250,8 @@ export function useSettings(options: UseSettingsOptions = {}) {
             : result.settings.config,
         );
         latestConfigRef.current = result.settings.config;
-        setSharingShutdownUnconfirmed(result.sharing_shutdown_unconfirmed);
-        onApplied?.();
+        // A queued tray reload owns verification until it has a fresh config.
+        if (!pendingReloadRef.current) onApplied?.();
 
         if (result.sharing_shutdown_unconfirmed) {
           onNotify?.(
@@ -204,19 +280,30 @@ export function useSettings(options: UseSettingsOptions = {}) {
         }
         return true;
       } catch (err) {
+        saveFailed = true;
         const msg = extractErrorMessage(err);
         setError(msg);
         onNotify?.("error", "保存配置失败", msg);
-        // Always reload real disk & daemon state after any rejection or failure
-        // (e.g. stale_config, consent_required, or authorize_failed) without wiping `error`
-        // or discarding unsaved connection edits when triggered by an instant sharing toggle.
-        await load({
-          preserveError: true,
-          preserveConnectionDraft,
-        });
-        onApplied?.();
         return false;
       } finally {
+        saveInFlightRef.current = false;
+        const pending = pendingReloadRef.current;
+        pendingReloadRef.current = null;
+        // Merge failure recovery with queued reads only after releasing the save gate.
+        if (pending || saveFailed) {
+          const reloaded = load({
+            preserveError: saveFailed || pending?.opts.preserveError,
+            preserveConnectionDraft:
+              (saveFailed && preserveConnectionDraft) || pending?.opts.preserveConnectionDraft,
+          });
+          if (pending) {
+            void reloaded.then((next) => {
+              for (const resolve of pending.resolvers) resolve(next);
+            });
+          } else if (await reloaded) {
+            onApplied?.();
+          }
+        }
         setSaving(false);
       }
     },
@@ -225,8 +312,8 @@ export function useSettings(options: UseSettingsOptions = {}) {
 
   const save = useCallback(
     (mode: SaveMode, restartDaemon = true) =>
-      saveConfig(draft, mode, restartDaemon),
-    [draft, saveConfig],
+      invalidTarget ? Promise.resolve(false) : saveConfig(draft, mode, restartDaemon),
+    [draft, invalidTarget, saveConfig],
   );
 
   const toggleAutostart = useCallback(
@@ -292,71 +379,37 @@ export function useSettings(options: UseSettingsOptions = {}) {
     }
   }, [onNotify]);
 
+  const canEnableSharing = useCallback((sessionSaved: boolean) => {
+    if (guard.current.daemonUnknown) {
+      onNotify?.("info", "连接状态未知", "请恢复控制通道后再开启共享。");
+      return false;
+    }
+    if (guard.current.hasUnsavedTargetChange) {
+      onNotify?.("info", "请先保存目标设备变更", "请前往设置页保存目标设备，再开启共享。");
+      return false;
+    }
+    if (!sessionSaved) {
+      onNotify?.("info", "请先登录小米账号", "完成扫码登录后即可开启剪贴板与文件共享。");
+      return false;
+    }
+    return true;
+  }, [onNotify]);
+
   const applySharingPatch = useCallback(
-    async (
-      patch: Partial<Pick<ConfigDto, "clipboard" | "long_text" | "images" | "files">>,
-      sessionSaved: boolean,
-    ) => {
+    async (patch: SharingPatch, sessionSaved: boolean) => {
       const latest = snapshotRef.current;
-      if (loading || !latest) return false;
-
-      const current = latest.config;
-      const expectedRevision = latest.config_revision;
-      const authorized = latest.sharing_authorized;
-
-      const next: ConfigDto = { ...current, ...patch };
-      if (!next.clipboard) {
-        next.long_text = false;
-        next.images = false;
-        next.files = null;
-      }
-
-      if (!next.clipboard) {
-        return saveConfig(next, "save_only", true, expectedRevision, true);
-      }
-
-      const isSubset =
-        current.clipboard &&
-        (!next.long_text || current.long_text) &&
-        (!next.images || current.images) &&
-        (next.files === null || next.files === current.files);
-
-      const isDisablingOrNarrowing =
-        (current.long_text && !next.long_text) ||
-        (current.images && !next.images) ||
-        (current.files !== null && next.files === null);
-
-      if (isDisablingOrNarrowing && isSubset) {
-        const mode: SaveMode = authorized ? "shrink_consent" : "save_only";
-        return saveConfig(next, mode, true, expectedRevision, true);
-      }
-
-      if (!sessionSaved) {
-        onNotify?.(
-          "info",
-          "请先登录小米账号",
-          "完成扫码登录后即可开启剪贴板与文件共享。",
-        );
-        return false;
-      }
-
-      return saveConfig(next, "explicit_consent", true, expectedRevision, true);
+      if (guard.current.loading || guard.current.saving || !latest) return false;
+      const { next, mode } = sharingChange(latest, patch);
+      if (mode === "explicit_consent" && !canEnableSharing(sessionSaved)) return false;
+      return saveConfig(next, mode, true, latest.config_revision, true);
     },
-    [loading, onNotify, saveConfig],
+    [canEnableSharing, saveConfig],
   );
 
   const pickFilesFolder = useCallback(
     async (sessionSaved: boolean) => {
       const latest = snapshotRef.current;
-      if (loading || !latest || pickingFolderRef.current) return;
-      if (!sessionSaved) {
-        onNotify?.(
-          "info",
-          "请先登录小米账号",
-          "完成扫码登录后即可开启文件共享。",
-        );
-        return;
-      }
+      if (loading || !latest || pickingFolderRef.current || !canEnableSharing(sessionSaved)) return;
       pickingFolderRef.current = true;
       setPickingFolder(true);
       try {
@@ -371,12 +424,15 @@ export function useSettings(options: UseSettingsOptions = {}) {
         setPickingFolder(false);
       }
     },
-    [applySharingPatch, loading, onNotify],
+    [applySharingPatch, canEnableSharing, loading, onNotify],
   );
 
   return {
     snapshot,
     draft,
+    daemonUnknown,
+    hasUnsavedTargetChange,
+    invalidTarget,
     loading,
     saving,
     pickingFolder,
@@ -389,7 +445,6 @@ export function useSettings(options: UseSettingsOptions = {}) {
     updateDraft,
     resetDraft,
     save,
-    saveConfig,
     applySharingPatch,
     toggleAutostart,
     toggleMinimizeToTray,
