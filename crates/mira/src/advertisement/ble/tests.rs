@@ -20,6 +20,10 @@ fn same_event_carriers_and_truncation() {
         if split < 7 {
             frame.add_manufacturer(COMPANY, &[&[255, 0x12][..], &HEADER[split..]].concat());
         }
+        if split == 0 {
+            assert!(frame.decode().is_none());
+            continue;
+        }
         let ad = frame.decode().unwrap();
         assert_eq!((ad.kind, ad.id), (1, [1, 2, 3, 4]));
     }
@@ -111,10 +115,15 @@ fn service_widths_and_endpoint_validation() {
 
 #[test]
 fn fixed_wire_layout_reassembles_address_with_no_account_or_group() {
+    let continuation = [7, 0x12, 0x12, 192, 168, 1, 8, 0x12, 0x34, 0xff];
+    let mut isolated = Fragments::default();
+    isolated.add_manufacturer(COMPANY, &continuation);
+    assert!(isolated.decode().is_none());
+
     // N only: [7..11] carries the first four displaced service bytes.
     let mut frame = Fragments::default();
     frame.add_service("fcc0", &[1, 4, 1, 1, 2, 3, 4, 0xa3, 9, 1, 0x34, 5, 6, 7]);
-    frame.add_manufacturer(COMPANY, &[7, 0x12, 0x12, 192, 168, 1, 8, 0x12, 0x34, 0xff]);
+    frame.add_manufacturer(COMPANY, &continuation);
     let ad = frame.decode().unwrap();
     assert_eq!(ad.no_group_id, Some([5, 6, 7]));
     assert_eq!(ad.address, Some("192.168.1.8:4660".parse().unwrap()));

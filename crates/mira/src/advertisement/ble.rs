@@ -35,6 +35,10 @@ impl Fragments {
     }
 
     pub fn decode(mut self) -> Option<Advertisement> {
+        // Manufacturer data is a continuation, never a standalone header.
+        if self.service.is_empty() {
+            return None;
+        }
         let second = match self.manufacturer.as_slice() {
             [] => &[][..],
             [n, 0x12, rest @ ..] => rest.get(..usize::from(*n).min(rest.len()))?,
