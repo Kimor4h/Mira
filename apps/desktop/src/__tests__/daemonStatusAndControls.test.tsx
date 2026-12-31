@@ -15,6 +15,8 @@ const mockDaemonService = vi.hoisted(() => ({
   start: vi.fn<() => Promise<DaemonSnapshot>>(),
   stop: vi.fn<() => Promise<DaemonSnapshot>>(),
   restart: vi.fn<() => Promise<DaemonSnapshot>>(),
+  onStateChanged: vi.fn<() => Promise<() => void>>(),
+  onSyncActivity: vi.fn<() => Promise<() => void>>(),
 }));
 
 const mockConfigService = vi.hoisted(() => ({
@@ -22,6 +24,8 @@ const mockConfigService = vi.hoisted(() => ({
   save: vi.fn(),
   setAutostart: vi.fn(),
   setMinimizeToTray: vi.fn(),
+  setNotificationsEnabled: vi.fn(),
+  openFilesFolder: vi.fn(),
   pickDirectory: vi.fn(),
 }));
 
@@ -96,6 +100,7 @@ function makeDaemon(overrides: Partial<DaemonSnapshot> = {}): DaemonSnapshot {
     files: false,
     daemon_exe_found: true,
     configured_name: null,
+    activities: [],
     ...overrides,
   };
 }
@@ -113,6 +118,7 @@ function makeSettings(
     daemon_running: false,
     daemon_state: "stopped",
     minimize_to_tray: false,
+    notifications_enabled: true,
     tray_available: true,
     ...overrides,
   };
@@ -150,6 +156,8 @@ describe("daemon status recovery and stop controls", () => {
       valid_until_unix: 1_900_000_000,
     });
     mockAccountService.onLoginProgress.mockResolvedValue(() => {});
+    mockDaemonService.onStateChanged.mockResolvedValue(() => {});
+    mockDaemonService.onSyncActivity.mockResolvedValue(() => {});
   });
 
   afterEach(() => {
@@ -1165,5 +1173,42 @@ describe("daemon status recovery and stop controls", () => {
     expect(screen.getByText("后台状态未知")).toBeTruthy();
     expect(screen.queryByText("在线")).toBeNull();
     expect(screen.queryByText("Redmi K40 Gaming")).toBeNull();
+  });
+
+  it("displays real-time sync activity strip and opens files folder on file_received", async () => {
+    mockConfigService.load.mockResolvedValue(
+      makeSettings({
+        config: { ...BASE_CONFIG, clipboard: true, files: "D:\\MiraShare" },
+        sharing_authorized: true,
+        daemon_running: true,
+        daemon_state: "running",
+      }),
+    );
+    mockDaemonService.status.mockResolvedValue(
+      makeDaemon({
+        pid: 42,
+        clipboard: true,
+        files: true,
+        activities: [
+          {
+            seq: 1,
+            kind: "file_received",
+            bytes: 2 * 1024 * 1024,
+            unix_secs: 1_700_000_000,
+          },
+        ],
+      }),
+    );
+    mockConfigService.openFilesFolder.mockResolvedValue(undefined);
+
+    render(<App />);
+    await flushMicrotasks();
+
+    expect(screen.getByText("已收到共享文件")).toBeTruthy();
+    expect(screen.getByText(/2\.0 MiB/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "打开目录" }));
+    await flushMicrotasks();
+    expect(mockConfigService.openFilesFolder).toHaveBeenCalledTimes(1);
   });
 });

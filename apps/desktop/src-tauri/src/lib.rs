@@ -3,6 +3,7 @@ mod commands;
 mod daemon_exe;
 mod dto;
 mod error;
+mod notify;
 mod state;
 mod tray;
 
@@ -28,6 +29,7 @@ pub fn run() {
             // Do not crash on minimal Linux compositors without a StatusNotifierItem host.
             let tray_available = tray::setup(app).is_ok();
             state.set_tray_available(tray_available);
+            tray::start_monitor(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -60,6 +62,8 @@ pub fn run() {
             commands::config::settings_save,
             commands::config::autostart_set,
             commands::config::window_tray_behavior_set,
+            commands::config::notifications_enabled_set,
+            commands::config::open_files_folder,
             commands::doctor::doctor_run,
         ])
         .run(tauri::generate_context!())

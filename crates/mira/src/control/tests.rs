@@ -1,9 +1,11 @@
 use super::{
     client::request,
     config::{Config, ConfigLock, ConfigReadLock},
-    ipc::{Phase, Status, create_token, endpoint, listen, write_all_with_timeout},
+    ipc::{
+        Phase, Status, SyncActivityKind, create_token, endpoint, listen, write_all_with_timeout,
+    },
     process::resolve_daemon_exe_in,
-    server::{respond, serve_control},
+    server::{activity_from_event, record_activity, respond, serve_control},
 };
 use interprocess::local_socket::prelude::*;
 use std::{
@@ -97,6 +99,44 @@ fn legacy_status_defaults_and_current_wire_keys() {
             "long_text": true, "images": false, "files": false, "connected_devices": 0
         })
     );
+}
+
+#[test]
+fn sync_activity_ring_buffer_bounds_history_and_maps_events() {
+    use crate::service::Event;
+
+    assert_eq!(
+        activity_from_event(&Event::ClipboardReceived { bytes: 512 }),
+        Some((SyncActivityKind::TextReceived, Some(512)))
+    );
+    assert_eq!(
+        activity_from_event(&Event::ClipboardImageReceived { bytes: 4096 }),
+        Some((SyncActivityKind::ImageReceived, Some(4096)))
+    );
+    assert_eq!(
+        activity_from_event(&Event::ClipboardFileReceived { bytes: 8192 }),
+        Some((SyncActivityKind::FileReceived, Some(8192)))
+    );
+    assert_eq!(
+        activity_from_event(&Event::ClipboardInboxFull),
+        Some((SyncActivityKind::InboxFull, None))
+    );
+    assert_eq!(activity_from_event(&Event::Searching), None);
+
+    let mut status = Status::stopped();
+    let mut seq = 0;
+    for i in 0..12 {
+        record_activity(
+            &mut status,
+            &mut seq,
+            SyncActivityKind::TextReceived,
+            Some(i * 10),
+            1_700_000_000 + i as u64,
+        );
+    }
+    assert_eq!(status.activities.len(), 8);
+    assert_eq!(status.activities.first().unwrap().seq, 5);
+    assert_eq!(status.activities.last().unwrap().seq, 12);
 }
 
 fn directory(test: &str) -> PathBuf {
@@ -230,6 +270,7 @@ fn local_socket_status_and_stop() {
         long_text: true,
         images: true,
         files: true,
+        activities: Vec::new(),
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let server = {
@@ -258,13 +299,7 @@ fn stalled_control_client_does_not_block_status() {
     let status = Arc::new(Mutex::new(Status {
         state: Phase::Searching,
         pid: Some(7),
-        connected_devices: 0,
-        devices: Vec::new(),
-        sharing_pending: false,
-        clipboard: false,
-        long_text: false,
-        images: false,
-        files: false,
+        ..Status::stopped()
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let server = {
@@ -618,6 +653,7 @@ fn local_socket_handles_large_status_payload() {
         long_text: true,
         images: true,
         files: true,
+        activities: Vec::new(),
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let server = {

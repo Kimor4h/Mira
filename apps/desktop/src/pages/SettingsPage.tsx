@@ -1,7 +1,9 @@
 import {
   AlertTriangle,
   AppWindow,
+  Bell,
   Clipboard,
+  ExternalLink,
   FileText,
   FolderOpen,
   Image as ImageIcon,
@@ -51,6 +53,8 @@ interface SettingsPageProps {
   ) => void;
   onToggleAutostart: (enabled: boolean) => void;
   onToggleMinimizeToTray: (enabled: boolean) => void;
+  onToggleNotifications: (enabled: boolean) => void;
+  onOpenFilesFolder: () => void;
   onPickFilesFolder: () => void;
 }
 
@@ -94,6 +98,8 @@ export function SettingsPage({
   onApplySharingPatch,
   onToggleAutostart,
   onToggleMinimizeToTray,
+  onToggleNotifications,
+  onOpenFilesFolder,
   onPickFilesFolder,
 }: SettingsPageProps) {
   const targetMode: TargetMode = draft.name !== null ? "named" : "auto";
@@ -307,16 +313,28 @@ export function SettingsPage({
               </div>
               <div className="flex items-center gap-1">
                 {savedSharing.files && (
-                  <button
-                    type="button"
-                    title="关闭文件共享"
-                    aria-label="关闭文件共享"
-                    onClick={() => onApplySharingPatch({ files: null })}
-                    disabled={sharingDisabled}
-                    className="mira-pressable flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-[var(--mira-text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      title="打开接收目录"
+                      aria-label="打开接收目录"
+                      onClick={onOpenFilesFolder}
+                      disabled={sharingDisabled}
+                      className="mira-pressable flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-[var(--mira-text-muted)] hover:bg-blue-500/10 hover:text-blue-600 dark:hover:text-blue-400"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      title="关闭文件共享"
+                      aria-label="关闭文件共享"
+                      onClick={() => onApplySharingPatch({ files: null })}
+                      disabled={sharingDisabled}
+                      className="mira-pressable flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-[var(--mira-text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -437,6 +455,27 @@ export function SettingsPage({
             checked={!reducedMotion}
             onChange={onToggleReducedMotion}
             label="切换界面微动效"
+          />
+        </div>
+
+        <div className="mira-surface col-span-2 flex items-center justify-between gap-2 rounded-2xl px-3 py-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-500/10 text-[var(--mira-text-secondary)]">
+              <AppIcon icon={Bell} className="h-3.5 w-3.5" />
+            </div>
+            <div className="min-w-0">
+              <div className="truncate text-xs font-medium text-[var(--mira-text)]">
+                同步 Toast 提示
+              </div>
+              <div className="truncate text-[10px] text-[var(--mira-text-muted)]">
+                收到剪贴板文本、图片或文件时在窗口内弹出轻量提示
+              </div>
+            </div>
+          </div>
+          <InkSwitch
+            checked={snapshot?.notifications_enabled ?? true}
+            onChange={onToggleNotifications}
+            label="开启实时同步 Toast 提示"
           />
         </div>
       </div>

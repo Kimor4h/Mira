@@ -236,6 +236,28 @@ export function useSettings(options: UseSettingsOptions = {}) {
     [onNotify],
   );
 
+  const toggleNotifications = useCallback(
+    async (enabled: boolean) => {
+      try {
+        const current = await configService.setNotificationsEnabled(enabled);
+        setSnapshot((prev) =>
+          prev ? { ...prev, notifications_enabled: current } : prev,
+        );
+      } catch (err) {
+        onNotify?.("error", "更新通知设置失败", extractErrorMessage(err));
+      }
+    },
+    [onNotify],
+  );
+
+  const openFilesFolder = useCallback(async () => {
+    try {
+      await configService.openFilesFolder();
+    } catch (err) {
+      onNotify?.("error", "无法打开接收目录", extractErrorMessage(err));
+    }
+  }, [onNotify]);
+
   const applySharingPatch = useCallback(
     async (
       patch: Partial<Pick<ConfigDto, "clipboard" | "long_text" | "images" | "files">>,
@@ -328,6 +350,8 @@ export function useSettings(options: UseSettingsOptions = {}) {
     applySharingPatch,
     toggleAutostart,
     toggleMinimizeToTray,
+    toggleNotifications,
+    openFilesFolder,
     pickFilesFolder,
   };
 }

@@ -7,6 +7,7 @@ use crate::{
     },
     error::{CommandError, CommandResult},
     state::AppState,
+    tray,
 };
 use mira::{
     account::cert,
@@ -15,12 +16,14 @@ use mira::{
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    process::Command,
 };
 use tauri::{AppHandle, Manager, State};
 
 #[derive(Debug, Clone, Copy, Default)]
 struct UiPrefs {
     minimize_to_tray: bool,
+    notifications_enabled: bool,
     tray_available: bool,
 }
 
@@ -129,6 +132,7 @@ fn build_snapshot_unlocked(
         daemon_running: daemon_state == DaemonRuntimeState::Running,
         daemon_state,
         minimize_to_tray: prefs.minimize_to_tray,
+        notifications_enabled: prefs.notifications_enabled,
         tray_available: prefs.tray_available,
     })
 }
@@ -333,6 +337,7 @@ fn save_with_ops(
 pub async fn settings_load(state: State<'_, AppState>) -> CommandResult<SettingsSnapshotDto> {
     let prefs = UiPrefs {
         minimize_to_tray: state.minimize_to_tray(),
+        notifications_enabled: state.notifications_enabled(),
         tray_available: state.tray_available(),
     };
     tauri::async_runtime::spawn_blocking(move || build_snapshot_with(&RealConfigOps, prefs))
@@ -342,16 +347,105 @@ pub async fn settings_load(state: State<'_, AppState>) -> CommandResult<Settings
 
 #[tauri::command]
 pub async fn settings_save(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: SaveConfigInput,
 ) -> CommandResult<SaveConfigResultDto> {
     let prefs = UiPrefs {
         minimize_to_tray: state.minimize_to_tray(),
+        notifications_enabled: state.notifications_enabled(),
         tray_available: state.tray_available(),
     };
-    tauri::async_runtime::spawn_blocking(move || save_with_ops(&RealConfigOps, input, prefs))
+    let result =
+        tauri::async_runtime::spawn_blocking(move || save_with_ops(&RealConfigOps, input, prefs))
+            .await
+            .map_err(|_| CommandError::new("internal", "保存配置任务中断"))?;
+    if result.is_ok() {
+        tray::refresh_now(&app);
+    }
+    result
+}
+
+pub(crate) fn toggle_clipboard_from_tray(app: &AppHandle, enabled: bool) -> CommandResult<()> {
+    let state = app.state::<AppState>();
+    let prefs = UiPrefs {
+        minimize_to_tray: state.minimize_to_tray(),
+        notifications_enabled: state.notifications_enabled(),
+        tray_available: state.tray_available(),
+    };
+    let snapshot = build_snapshot_with(&RealConfigOps, prefs)?;
+    let mut next = snapshot.config;
+    if enabled {
+        next.clipboard = true;
+    } else {
+        next.clipboard = false;
+        next.long_text = false;
+        next.images = false;
+        next.files = None;
+    }
+    let mode = if enabled {
+        SaveMode::ExplicitConsent
+    } else {
+        SaveMode::SaveOnly
+    };
+    save_with_ops(
+        &RealConfigOps,
+        SaveConfigInput {
+            config: next,
+            expected_revision: snapshot.config_revision,
+            mode,
+            restart_daemon: true,
+        },
+        prefs,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn open_configured_files_folder() -> CommandResult<()> {
+    let config = Config::load_default().map_err(CommandError::from)?;
+    let folder = config
+        .files
+        .ok_or_else(|| CommandError::new("not_configured", "尚未配置共享文件目录"))?;
+    let meta = fs::symlink_metadata(&folder).map_err(CommandError::from)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(CommandError::new(
+            "invalid_folder",
+            "共享文件目录不存在或为无效链接，请重新选择目录",
+        ));
+    }
+    #[cfg(windows)]
+    let status = Command::new("explorer").arg(&folder).spawn();
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open").arg(&folder).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = Command::new("xdg-open").arg(&folder).spawn();
+
+    status.map_err(|error| CommandError::new("open_failed", format!("无法打开目录：{error}")))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn notifications_enabled_set(app: AppHandle, enabled: bool) -> CommandResult<bool> {
+    let handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        handle
+            .state::<AppState>()
+            .set_notifications_enabled(enabled)
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "更新通知设置任务中断"))?;
+    if result.is_ok() {
+        tray::refresh_now(&app);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn open_files_folder() -> CommandResult<()> {
+    tauri::async_runtime::spawn_blocking(open_configured_files_folder)
         .await
-        .map_err(|_| CommandError::new("internal", "保存配置任务中断"))?
+        .map_err(|_| CommandError::new("internal", "打开目录任务中断"))?
 }
 
 #[tauri::command]

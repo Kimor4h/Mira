@@ -1,6 +1,9 @@
 use super::{
     config::Config,
-    ipc::{ControlRequest, Phase, Status, create_token, listen, read_line, write_all_nonblocking},
+    ipc::{
+        ControlRequest, Phase, Status, SyncActivity, SyncActivityKind, create_token, listen,
+        read_line, write_all_nonblocking,
+    },
 };
 use crate::service::{self, Event};
 use interprocess::local_socket::{Stream, prelude::*};
@@ -12,9 +15,52 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
+
+const MAX_ACTIVITIES: usize = 8;
+
+pub(super) fn activity_from_event(event: &Event) -> Option<(SyncActivityKind, Option<usize>)> {
+    match event {
+        Event::ClipboardSent { bytes } => Some((SyncActivityKind::TextSent, Some(*bytes))),
+        Event::ClipboardReceived { bytes } => Some((SyncActivityKind::TextReceived, Some(*bytes))),
+        Event::ClipboardImageSent { bytes } => Some((SyncActivityKind::ImageSent, Some(*bytes))),
+        Event::ClipboardImageReceived { bytes } => {
+            Some((SyncActivityKind::ImageReceived, Some(*bytes)))
+        }
+        Event::ClipboardFileSent { bytes } => Some((SyncActivityKind::FileSent, Some(*bytes))),
+        Event::ClipboardFileReceived { bytes } => {
+            Some((SyncActivityKind::FileReceived, Some(*bytes)))
+        }
+        Event::ClipboardInboxFull => Some((SyncActivityKind::InboxFull, None)),
+        Event::ClipboardUnsupported => Some((SyncActivityKind::Unsupported, None)),
+        Event::ClipboardFailed { .. } | Event::ClipboardRequestRejected { .. } => {
+            Some((SyncActivityKind::Failed, None))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn record_activity(
+    status: &mut Status,
+    next_seq: &mut u64,
+    kind: SyncActivityKind,
+    bytes: Option<usize>,
+    unix_secs: u64,
+) {
+    *next_seq = next_seq.saturating_add(1);
+    status.activities.push(SyncActivity {
+        seq: *next_seq,
+        kind,
+        bytes,
+        unix_secs,
+    });
+    if status.activities.len() > MAX_ACTIVITIES {
+        let excess = status.activities.len() - MAX_ACTIVITIES;
+        status.activities.drain(..excess);
+    }
+}
 
 pub(super) fn respond(
     mut stream: Stream,
@@ -108,7 +154,9 @@ pub(super) fn serve(config: Config, dir: &Path) -> io::Result<()> {
         long_text: false,
         images: false,
         files: false,
+        activities: Vec::new(),
     }));
+    let mut next_activity_seq: u64 = 0;
     let options = config.clipboard_options()?;
     let files = config.files.is_some();
     let ready_dir = dir.to_path_buf();
@@ -149,6 +197,15 @@ pub(super) fn serve(config: Config, dir: &Path) -> io::Result<()> {
                 current.long_text = enabled && config.long_text;
                 current.images = enabled && config.images;
                 current.files = enabled && files;
+                return Ok(());
+            }
+            if let Some((kind, bytes)) = activity_from_event(&event) {
+                let unix_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let mut current = status.lock().unwrap();
+                record_activity(&mut current, &mut next_activity_seq, kind, bytes, unix_secs);
                 return Ok(());
             }
             let state = match event {

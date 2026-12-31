@@ -7,7 +7,7 @@ mod process;
 mod server;
 
 pub use config::{Config, ConfigLock, ConfigReadLock, DEFAULT_IDLE, config_path, validate_sharing};
-pub use ipc::{Phase, Status};
+pub use ipc::{Phase, Status, SyncActivity, SyncActivityKind};
 pub use process::resolve_daemon_exe;
 
 use std::{

@@ -14,12 +14,19 @@ import { DevicesPage } from "@/pages/DevicesPage";
 import { DoctorPage } from "@/pages/DoctorPage";
 import { HomePanel, type SharingToggle } from "@/pages/HomePanel";
 import { SettingsPage } from "@/pages/SettingsPage";
-import type { ConfigDto, NavTab } from "@/types/mira";
+import { daemonService } from "@/services/daemon";
+import {
+  describeSyncActivity,
+  type ConfigDto,
+  type NavTab,
+  type SyncActivityDto,
+} from "@/types/mira";
 
 const MOTION_STORAGE_KEY = "mira.desktop.reduced_motion";
 
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("home");
+  const [liveActivity, setLiveActivity] = useState<SyncActivityDto | null>(null);
   const [animateDockPop, setAnimateDockPop] = useState(false);
   const [newlyConnectedKeys, setNewlyConnectedKeys] = useState<Set<string>>(
     () => new Set(),
@@ -218,6 +225,70 @@ export function App() {
     [sessionSaved, settings, toasts],
   );
 
+  const notificationsEnabledRef = useRef(true);
+  useEffect(() => {
+    notificationsEnabledRef.current =
+      settings.snapshot?.notifications_enabled ?? true;
+  }, [settings.snapshot?.notifications_enabled]);
+
+  // Sync UI state immediately when user clicks dynamic tray actions or receives sync events.
+  useEffect(() => {
+    let active = true;
+    let unlistenState: (() => void) | null = null;
+    let unlistenActivity: (() => void) | null = null;
+
+    void daemonService
+      .onStateChanged(() => {
+        if (!active) return;
+        void daemon.refresh();
+        void settings.reload();
+      })
+      .then((fn) => {
+        if (active) unlistenState = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    void daemonService
+      .onSyncActivity((activity) => {
+        if (!active) return;
+        setLiveActivity(activity);
+        void daemon.refresh();
+        if (
+          document.visibilityState === "visible" &&
+          notificationsEnabledRef.current
+        ) {
+          const summary = describeSyncActivity(activity);
+          if (summary.notifyInApp) {
+            toasts.push(summary.tone, summary.title, summary.detail);
+          }
+        }
+      })
+      .then((fn) => {
+        if (active) unlistenActivity = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlistenState?.();
+      unlistenActivity?.();
+    };
+  }, [daemon.refresh, settings.reload, toasts.push]);
+
+  const latestActivity = useMemo(() => {
+    const polled = daemon.snapshot?.activities;
+    const fromSnapshot =
+      polled && polled.length > 0 ? polled[polled.length - 1] : null;
+    if (!fromSnapshot) return daemonRunning ? liveActivity : null;
+    if (!liveActivity) return fromSnapshot;
+    return liveActivity.unix_secs >= fromSnapshot.unix_secs &&
+      liveActivity.seq > fromSnapshot.seq
+      ? liveActivity
+      : fromSnapshot;
+  }, [daemon.snapshot?.activities, daemonRunning, liveActivity]);
+
   useEffect(() => {
     if (account.notice) {
       toasts.push("success", "操作完成", account.notice);
@@ -258,6 +329,8 @@ export function App() {
             onRestartDaemon={() => void daemon.restart()}
             onSwitchMode={handleSwitchMode}
             onQuickToggleSharing={handleQuickToggleSharing}
+            latestActivity={latestActivity}
+            onOpenFilesFolder={() => void settings.openFilesFolder()}
             onScan={() => void discovery.scan(5)}
             onNavigate={setActiveTab}
           />
@@ -321,6 +394,10 @@ export function App() {
             onToggleMinimizeToTray={(enabled) =>
               void settings.toggleMinimizeToTray(enabled)
             }
+            onToggleNotifications={(enabled) =>
+              void settings.toggleNotifications(enabled)
+            }
+            onOpenFilesFolder={() => void settings.openFilesFolder()}
             onPickFilesFolder={() => void settings.pickFilesFolder(sessionSaved)}
           />
         )}
