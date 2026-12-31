@@ -43,19 +43,37 @@ npm install
 npm run tauri dev
 ```
 
-生产构建：
+生产构建（自动随包打入 `mira` sidecar 安装包）：
 
 ```sh
-# 仓库根目录构建 release 后台程序
+# 1. 仓库根目录构建 release 后台程序
 cargo build --release --locked
 
-# 构建桌面端（前端打包 + Tauri 应用）
+# 2. 构建带内置 mira sidecar 的桌面端安装包
+#    Windows 默认产出 NSIS（currentUser）安装包；Linux 默认产出 .deb 与 .rpm
 cd apps/desktop
 npm ci
-npm run tauri build
+npm run tauri:bundle
 ```
 
-部署时请将 `mira`（Windows 为 `mira.exe`）与桌面端放在同一目录，或将其加入系统 `PATH`。
+- **Windows（NSIS）**：采用当前用户安装（无需管理员权限），与 `mira.exe` 一并安装在应用目录中；覆盖升级与卸载前会自动尝试执行 `mira.exe daemon stop` 释放后台进程占用，正式卸载时仅清理指向当前安装目录的自启项。
+- **Linux（`.deb` / `.rpm`）**：`mira-desktop` 与 `mira` 均安装至 `/usr/bin/`，桌面端自启与终端 CLI 共用同一稳定路径。
+- **独立运行**：若直接运行未打包的裸二进制（`npm run tauri build`），请将 `mira`（Windows 为 `mira.exe`）与桌面端放在同一目录，或将其加入系统 `PATH`。
+
+## 发布流程
+
+推送 `v*` 标签（如 `v0.1.0`）会触发 `.github/workflows/release.yml`：
+
+1. 升级版本号并同步 lockfile：
+
+```sh
+node scripts/bump-version.mjs 0.1.0
+cargo check --workspace
+cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+node scripts/verify-version.mjs
+```
+
+2. 提交并推送 `v0.1.0` 标签后，CI 会自动构建 Windows（NSIS 安装包 + CLI `.zip`）与 Linux（`.deb` + `.rpm` + CLI `.tar.gz`），校验包内 sidecar，生成 `SHA256SUMS.txt` 与构建溯源证明，并创建 **Draft GitHub Release** 供人工核对后发布。也可以通过 GitHub Actions 的 `workflow_dispatch` 触发不发布 Release 的演练构建。
 
 ## Linux / Wayland / Niri 说明
 
