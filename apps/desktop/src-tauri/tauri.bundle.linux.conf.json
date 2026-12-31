@@ -1,0 +1,16 @@
+{
+  "bundle": {
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/bin/mira": "binaries/mira"
+        }
+      },
+      "rpm": {
+        "files": {
+          "/usr/bin/mira": "binaries/mira"
+        }
+      }
+    }
+  }
+}

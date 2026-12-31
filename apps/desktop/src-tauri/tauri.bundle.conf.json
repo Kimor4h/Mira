@@ -1,7 +1,6 @@
 {
   "bundle": {
     "active": true,
-    "externalBin": ["binaries/mira"],
     "category": "Utility",
     "shortDescription": "Xiaomi cross-device connectivity desktop control interface",
     "license": "MIT",

@@ -99,14 +99,21 @@ function main() {
   opts.explicitTarget = Boolean(opts.target);
   opts.target = opts.target || detectHostTriple();
 
-  const ext = opts.target.includes("windows") ? ".exe" : "";
+  const isWindows = opts.target.includes("windows");
   const src = resolveSourceBinary(opts);
   const destDir = path.join(repoRoot, "apps", "desktop", "src-tauri", "binaries");
-  const dest = path.join(destDir, `mira-${opts.target}${ext}`);
+  // Windows bundles mira via Tauri externalBin (requires -<triple>.exe suffix).
+  // Linux bundles mira into /usr/bin/mira via deb.files/rpm.files to avoid a tauri-build 2.6.x
+  // panic under Cargo's nested `target/<profile>/build/<pkg>/` layout where `mira` collides
+  // with the `mira` library crate's build directory.
+  const dest = path.join(
+    destDir,
+    isWindows ? `mira-${opts.target}.exe` : "mira",
+  );
 
   fs.mkdirSync(destDir, { recursive: true });
   fs.copyFileSync(src, dest);
-  if (!ext) {
+  if (!isWindows) {
     fs.chmodSync(dest, 0o755);
   }
 
