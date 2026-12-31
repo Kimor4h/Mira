@@ -44,7 +44,9 @@ jobs:
             VERSION="$(node -p "require('./apps/desktop/package.json').version")"
             TAG="v${VERSION}"
           fi
-          node -e "JSON.parse(require('fs').readFileSync('apps/desktop/src-tauri/tauri.bundle.conf.json', 'utf8'))"
+          for cfg in apps/desktop/src-tauri/tauri.bundle*.conf.json; do
+            node -e "JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'))" "$cfg"
+          done
           PRERELEASE="false"
           if [[ "$VERSION" == *-* ]]; then
             PRERELEASE="true"
@@ -220,10 +222,10 @@ jobs:
           fi
           deb="${debs[0]}"
           rpm_pkg="${rpms[0]}"
-          dpkg-deb -c "$deb" | grep -Eq '(\./|/)usr/bin/mira$'
-          dpkg-deb -c "$deb" | grep -Eq '(\./|/)usr/bin/mira-desktop$'
-          rpm -qlp "$rpm_pkg" | grep -Eq '^/usr/bin/mira$'
-          rpm -qlp "$rpm_pkg" | grep -Eq '^/usr/bin/mira-desktop$'
+          dpkg-deb -c "$deb" | grep -Eq '^-rwx.+(\./|/)usr/bin/mira$'
+          dpkg-deb -c "$deb" | grep -Eq '^-rwx.+(\./|/)usr/bin/mira-desktop$'
+          rpm -qlvp "$rpm_pkg" | grep -Eq '^-rwx.+/usr/bin/mira$'
+          rpm -qlvp "$rpm_pkg" | grep -Eq '^-rwx.+/usr/bin/mira-desktop$'
           cp "$deb" release-assets/
           cp "$rpm_pkg" release-assets/
 

@@ -20,6 +20,16 @@ function run(cmd, args, cwd) {
   }
 }
 
+function platformOverlayConfig() {
+  if (process.platform === "win32") {
+    return "src-tauri/tauri.bundle.windows.conf.json";
+  }
+  if (process.platform === "linux") {
+    return "src-tauri/tauri.bundle.linux.conf.json";
+  }
+  throw new Error(`Unsupported desktop bundle platform: ${process.platform}`);
+}
+
 function defaultBundlesForPlatform() {
   if (process.platform === "win32") {
     return "nsis";
@@ -70,6 +80,8 @@ function main() {
     "build",
     "--config",
     "src-tauri/tauri.bundle.conf.json",
+    "--config",
+    platformOverlayConfig(),
   ];
   if (!hasBundles) {
     tauriArgs.push("--bundles", defaultBundlesForPlatform());
