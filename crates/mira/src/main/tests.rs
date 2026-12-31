@@ -93,9 +93,53 @@ fn empty_json_results_are_machine_readable() {
             assert_eq!(json["ble_available"], false);
             assert_eq!(json["ble_observed"], 0);
             assert_eq!(json["ble_endpoints"], 0);
+            assert_eq!(json["mdns_error"], false);
             assert_eq!(json["devices"], serde_json::json!([]));
         }
     }
+}
+
+#[test]
+fn doctor_display_distinguishes_ble_fallback_hardware_limit_and_mdns_error() {
+    let cli = Cli::try_parse_from(["mira", "doctor"]).unwrap();
+
+    let mut fallback_out = Vec::new();
+    let fallback = Report {
+        interfaces: 1,
+        mdns_ipv4: 1,
+        ble_available: true,
+        ble_extended: Some(true),
+        ble_scan_mode: Some(mira::BleScanMode::Legacy),
+        ..Report::default()
+    };
+    display(&mut fallback_out, &cli, &fallback).unwrap();
+    let fallback_text = String::from_utf8(fallback_out).unwrap();
+    assert!(fallback_text.contains("当前回退传统扫描"));
+    assert!(!fallback_text.contains("不支持 BLE 5.0 扩展广播"));
+
+    let mut unsupported_out = Vec::new();
+    let unsupported = Report {
+        interfaces: 1,
+        mdns_ipv4: 1,
+        ble_available: true,
+        ble_extended: Some(false),
+        ble_scan_mode: Some(mira::BleScanMode::Legacy),
+        ..Report::default()
+    };
+    display(&mut unsupported_out, &cli, &unsupported).unwrap();
+    let unsupported_text = String::from_utf8(unsupported_out).unwrap();
+    assert!(unsupported_text.contains("不支持 BLE 5.0 扩展广播"));
+
+    let mut mdns_err_out = Vec::new();
+    let mdns_err = Report {
+        interfaces: 1,
+        mdns_error: true,
+        ble_available: true,
+        ..Report::default()
+    };
+    display(&mut mdns_err_out, &cli, &mdns_err).unwrap();
+    let mdns_err_text = String::from_utf8(mdns_err_out).unwrap();
+    assert!(mdns_err_text.contains("mDNS 发现服务异常"));
 }
 
 #[test]

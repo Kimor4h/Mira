@@ -5,6 +5,7 @@ use crate::{
     error::{CommandError, CommandResult},
 };
 use mira::{
+    BleScanMode,
     account::cert::{self, Action},
     control::{self, Config, Phase},
 };
@@ -37,6 +38,17 @@ fn build_checks(input: &DoctorInputs<'_>) -> Vec<DoctorCheckItem> {
             title: "局域网接口与 mDNS 组播",
             status: "error",
             summary: "未检测到可用的非回环网络接口，请检查网络连接。".into(),
+        }
+    } else if discovery.mdns_error {
+        DoctorCheckItem {
+            id: "network",
+            title: "局域网接口与 mDNS 组播",
+            status: "warn",
+            summary: format!(
+                "检测到 {} 个网络接口，但 mDNS 发现服务异常或状态查询失败（本次发现 {} 台远端设备）。",
+                discovery.interfaces,
+                discovery.devices.len()
+            ),
         }
     } else if discovery.mdns_ipv4 == 0 && discovery.mdns_ipv6 == 0 {
         DoctorCheckItem {
@@ -72,6 +84,10 @@ fn build_checks(input: &DoctorInputs<'_>) -> Vec<DoctorCheckItem> {
             network
                 .summary
                 .push_str(" 当前蓝牙不支持 BLE 5.0 扩展广播，可能无法收到手机扩展 BLE 广播。");
+        } else if discovery.ble_scan_mode == Some(BleScanMode::Legacy) {
+            network.summary.push_str(
+                " 当前 BLE 扩展扫描异常，已回退传统扫描运行，可能无法收到手机扩展 BLE 广播。",
+            );
         }
     } else {
         network.summary.push_str(" BLE 扫描不可用，继续使用 mDNS。");
@@ -284,8 +300,10 @@ mod tests {
             unresolved: 0,
             mdns_ipv4: 2,
             mdns_ipv6: 1,
+            mdns_error: false,
             ble_available: true,
             ble_extended: Some(true),
+            ble_scan_mode: Some(BleScanMode::Extended),
             ble_observed: 3,
             ble_endpoints: 1,
             invalid: 0,
@@ -334,6 +352,49 @@ mod tests {
             sharing_authorized: Ok(false),
         });
         assert!(legacy_checks[0].summary.contains("不支持 BLE 5.0 扩展广播"));
+
+        // Supported hardware running in legacy fallback mode must not claim hardware limitation.
+        let mut fallback_ble = sample_discovery();
+        fallback_ble.ble_extended = Some(true);
+        fallback_ble.ble_scan_mode = Some(BleScanMode::Legacy);
+        let fallback_checks = build_checks(&DoctorInputs {
+            discovery: &fallback_ble,
+            account: AccountCheckInput::Status {
+                session_saved: true,
+                device_ready: true,
+            },
+            daemon_exe_found: true,
+            daemon_phase: Some(Phase::Connected),
+            connected_devices: 1,
+            config_ok: true,
+            config_clipboard: false,
+            sharing_authorized: Ok(false),
+        });
+        assert!(fallback_checks[0].summary.contains("已回退传统扫描运行"));
+        assert!(!fallback_checks[0].summary.contains("当前蓝牙不支持"));
+
+        // mDNS error with BLE healthy surfaces warn status and preserves BLE summary.
+        let mut mdns_failed = sample_discovery();
+        mdns_failed.mdns_ipv4 = 0;
+        mdns_failed.mdns_ipv6 = 0;
+        mdns_failed.mdns_error = true;
+        let mdns_failed_checks = build_checks(&DoctorInputs {
+            discovery: &mdns_failed,
+            account: AccountCheckInput::Status {
+                session_saved: true,
+                device_ready: true,
+            },
+            daemon_exe_found: true,
+            daemon_phase: Some(Phase::Connected),
+            connected_devices: 1,
+            config_ok: true,
+            config_clipboard: false,
+            sharing_authorized: Ok(false),
+        });
+        assert_eq!(mdns_failed_checks[0].status, "warn");
+        assert!(mdns_failed_checks[0].summary.contains("mDNS 发现服务异常"));
+        assert!(mdns_failed_checks[0].summary.contains("BLE 已观测 3 台"));
+
         assert_eq!(checks[1].status, "ok");
         assert_eq!(checks[2].status, "ok");
         assert_eq!(checks[3].status, "ok");

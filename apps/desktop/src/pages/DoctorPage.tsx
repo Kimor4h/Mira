@@ -158,7 +158,9 @@ export function DoctorPage({
                   ? "不可用"
                   : report.discovery.ble_extended === false
                     ? "仅传统 BLE"
-                    : "可用",
+                    : report.discovery.ble_scan_mode === "legacy"
+                      ? "传统扫描（已回退）"
+                      : "可用",
               },
               { label: "BLE 观测设备", value: report.discovery.ble_observed ?? 0 },
               { label: "BLE 同网端点", value: report.discovery.ble_endpoints ?? 0 },

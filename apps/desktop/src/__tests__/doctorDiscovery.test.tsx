@@ -33,6 +33,18 @@ it("renders older reports without BLE fields", () => {
 });
 
 it("flags adapters without BLE 5.0 extended advertising", () => {
-  show({ ble_available: true, ble_extended: false, ble_observed: 0, ble_endpoints: 0 });
+  show({ ble_available: true, ble_extended: false, ble_scan_mode: "legacy", ble_observed: 0, ble_endpoints: 0 });
   expect(screen.getByText("仅传统 BLE")).toBeTruthy();
+});
+
+it("distinguishes runtime legacy fallback from hardware limitation", () => {
+  show({ ble_available: true, ble_extended: true, ble_scan_mode: "legacy", ble_observed: 1, ble_endpoints: 0 });
+  expect(screen.getByText("传统扫描（已回退）")).toBeTruthy();
+  expect(screen.queryByText("仅传统 BLE")).toBeNull();
+});
+
+it("distinguishes unknown hardware capability in legacy fallback mode", () => {
+  show({ ble_available: true, ble_extended: null, ble_scan_mode: "legacy", ble_observed: 0, ble_endpoints: 0 });
+  expect(screen.getByText("传统扫描（已回退）")).toBeTruthy();
+  expect(screen.queryByText("仅传统 BLE")).toBeNull();
 });

@@ -30,15 +30,25 @@ pub(super) fn display(mut out: impl Write, cli: &Cli, report: &Report) -> io::Re
             "非回环网络接口 {}  |  本机服务 {}  |  未解析 {}",
             report.interfaces, report.local, report.unresolved
         )?;
-        writeln!(
-            out,
-            "已加入 mDNS 组播的接口数  IPv4 {}  |  IPv6 {}",
-            report.mdns_ipv4, report.mdns_ipv6
-        )?;
+        if report.mdns_error {
+            writeln!(
+                out,
+                "mDNS 发现服务异常（已降级，IPv4 {}  |  IPv6 {}）",
+                report.mdns_ipv4, report.mdns_ipv6
+            )?;
+        } else {
+            writeln!(
+                out,
+                "已加入 mDNS 组播的接口数  IPv4 {}  |  IPv6 {}",
+                report.mdns_ipv4, report.mdns_ipv6
+            )?;
+        }
         let ble_state = if !report.ble_available {
             "不可用"
         } else if report.ble_extended == Some(false) {
             "可用（不支持 BLE 5.0 扩展广播）"
+        } else if report.ble_scan_mode == Some(mira::BleScanMode::Legacy) {
+            "可用（当前回退传统扫描）"
         } else {
             "可用"
         };
