@@ -158,6 +158,32 @@ jobs:
         working-directory: apps/desktop
         run: npm run tauri:bundle -- --ci --bundles ${{ matrix.bundles }}
 
+      - name: Package and verify portable desktop archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/package-portable.mjs --out-dir release-assets --version "$env:VERSION"
+          if ($LASTEXITCODE -ne 0) {
+            throw "package-portable.mjs failed"
+          }
+          $portable = "release-assets/Mira_$($env:VERSION)_x64-portable.zip"
+          if (-not (Test-Path $portable)) {
+            throw "Expected portable archive not found: $portable"
+          }
+          $listing = & 7z l $portable
+          if ($LASTEXITCODE -ne 0) {
+            throw "7z failed to inspect portable archive"
+          }
+          if (-not ($listing | Select-String -Pattern '(^|[\\/ ])mira\.exe\s*$')) {
+            throw "Portable archive is missing mira.exe"
+          }
+          if (-not ($listing | Select-String -Pattern '(^|[\\/ ])mira-desktop\.exe\s*$')) {
+            throw "Portable archive is missing mira-desktop.exe"
+          }
+
       - name: Verify and collect desktop installer (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

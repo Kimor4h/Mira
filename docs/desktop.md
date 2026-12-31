@@ -54,9 +54,12 @@ cargo build --release --locked
 cd apps/desktop
 npm ci
 npm run tauri:bundle
+
+# 3.（可选，Windows）额外生成免安装便携版 .zip（含 mira-desktop.exe 与 mira.exe）
+npm run tauri:portable
 ```
 
-- **Windows（NSIS）**：采用当前用户安装（无需管理员权限），与 `mira.exe` 一并安装在应用目录中；覆盖升级与卸载前会自动尝试执行 `mira.exe daemon stop` 释放后台进程占用，正式卸载时仅清理指向当前安装目录的自启项。
+- **Windows（NSIS / 便携版）**：NSIS 安装包采用当前用户安装（无需管理员权限），与 `mira.exe` 一并安装在应用目录中，安装/卸载程序均使用 Mira 图标与向导横幅；覆盖升级与卸载前会自动尝试执行 `mira.exe daemon stop` 释放后台进程占用，正式卸载时仅清理指向当前安装目录的自启项。便携版 `.zip` 解压即可直接运行 `mira-desktop.exe`。
 - **Linux（`.deb` / `.rpm`）**：`mira-desktop` 与 `mira` 均安装至 `/usr/bin/`，桌面端自启与终端 CLI 共用同一稳定路径。
 - **独立运行**：若直接运行未打包的裸二进制（`npm run tauri build`），请将 `mira`（Windows 为 `mira.exe`）与桌面端放在同一目录，或将其加入系统 `PATH`。
 
@@ -73,7 +76,7 @@ cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
 node scripts/verify-version.mjs
 ```
 
-2. 提交并推送 `v0.1.0` 标签后，CI 会自动构建 Windows（NSIS 安装包 + CLI `.zip`）与 Linux（`.deb` + `.rpm` + CLI `.tar.gz`），校验包内 sidecar，生成 `SHA256SUMS.txt` 与构建溯源证明，并创建 **Draft GitHub Release** 供人工核对后发布。也可以通过 GitHub Actions 的 `workflow_dispatch` 触发不发布 Release 的演练构建。
+2. 提交并推送 `v0.1.0` 标签后，CI 会自动构建 Windows（NSIS 安装包、便携版 `.zip` 与 CLI `.zip`）与 Linux（`.deb`、`.rpm` 与 CLI `.tar.gz`），校验包内 sidecar，生成 `SHA256SUMS.txt` 与构建溯源证明，并创建 **Draft GitHub Release** 供人工核对后发布。也可以通过 GitHub Actions 的 `workflow_dispatch` 触发不发布 Release 的演练构建。
 
 ## Linux / Wayland / Niri 说明
 
