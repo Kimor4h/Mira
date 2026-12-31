@@ -120,6 +120,7 @@ export function useSettings(options: UseSettingsOptions = {}) {
       mode: SaveMode,
       restartDaemon = true,
       expectedRevisionOverride?: string,
+      preserveConnectionDraft = false,
     ) => {
       setSaving(true);
       setError(null);
@@ -133,7 +134,15 @@ export function useSettings(options: UseSettingsOptions = {}) {
           restart_daemon: restartDaemon,
         });
         setSnapshot(result.settings);
-        setDraft(result.settings.config);
+        setDraft((prev) =>
+          preserveConnectionDraft
+            ? {
+                ...result.settings.config,
+                name: prev.name,
+                idle_timeout: prev.idle_timeout,
+              }
+            : result.settings.config,
+        );
         latestConfigRef.current = result.settings.config;
         setSharingShutdownUnconfirmed(result.sharing_shutdown_unconfirmed);
         onApplied?.();
@@ -149,10 +158,10 @@ export function useSettings(options: UseSettingsOptions = {}) {
         } else if (mode !== "save_only") {
           onNotify?.(
             "success",
-            "共享授权已更新",
+            "共享设置已更新",
             result.daemon_restarted
-              ? "配置已保存并授权，后台服务已自动重启生效。"
-              : "配置已保存并完成当前账号共享授权。",
+              ? "配置已保存，后台服务已自动重启生效。"
+              : "配置已保存，共享设置已就绪。",
           );
         } else {
           onNotify?.(
@@ -227,16 +236,80 @@ export function useSettings(options: UseSettingsOptions = {}) {
     [onNotify],
   );
 
-  const pickFilesFolder = useCallback(async () => {
-    try {
-      const folder = await configService.pickDirectory(draft.files);
-      if (folder) {
-        updateDraft({ clipboard: true, files: folder });
+  const applySharingPatch = useCallback(
+    async (
+      patch: Partial<Pick<ConfigDto, "clipboard" | "long_text" | "images" | "files">>,
+      sessionSaved: boolean,
+    ) => {
+      if (loading || !snapshot) return false;
+
+      const current = snapshot.config;
+      const expectedRevision = snapshot.config_revision;
+      const authorized = snapshot.sharing_authorized;
+
+      const next: ConfigDto = { ...current, ...patch };
+      if (!next.clipboard) {
+        next.long_text = false;
+        next.images = false;
+        next.files = null;
       }
-    } catch (err) {
-      onNotify?.("error", "无法打开目录选择器", extractErrorMessage(err));
-    }
-  }, [draft.files, onNotify, updateDraft]);
+
+      if (!next.clipboard) {
+        return saveConfig(next, "save_only", true, expectedRevision, true);
+      }
+
+      const isSubset =
+        current.clipboard &&
+        (!next.long_text || current.long_text) &&
+        (!next.images || current.images) &&
+        (next.files === null || next.files === current.files);
+
+      const isDisablingOrNarrowing =
+        (current.long_text && !next.long_text) ||
+        (current.images && !next.images) ||
+        (current.files !== null && next.files === null);
+
+      if (isDisablingOrNarrowing && isSubset) {
+        const mode: SaveMode = authorized ? "shrink_consent" : "save_only";
+        return saveConfig(next, mode, true, expectedRevision, true);
+      }
+
+      if (!sessionSaved) {
+        onNotify?.(
+          "info",
+          "请先登录小米账号",
+          "完成扫码登录后即可开启剪贴板与文件共享。",
+        );
+        return false;
+      }
+
+      return saveConfig(next, "explicit_consent", true, expectedRevision, true);
+    },
+    [loading, onNotify, saveConfig, snapshot],
+  );
+
+  const pickFilesFolder = useCallback(
+    async (sessionSaved: boolean) => {
+      if (loading || !snapshot) return;
+      if (!sessionSaved) {
+        onNotify?.(
+          "info",
+          "请先登录小米账号",
+          "完成扫码登录后即可开启文件共享。",
+        );
+        return;
+      }
+      try {
+        const folder = await configService.pickDirectory(snapshot.config.files);
+        if (folder) {
+          await applySharingPatch({ clipboard: true, files: folder }, sessionSaved);
+        }
+      } catch (err) {
+        onNotify?.("error", "无法打开目录选择器", extractErrorMessage(err));
+      }
+    },
+    [applySharingPatch, loading, onNotify, snapshot],
+  );
 
   return {
     snapshot,
@@ -252,6 +325,7 @@ export function useSettings(options: UseSettingsOptions = {}) {
     resetDraft,
     save,
     saveConfig,
+    applySharingPatch,
     toggleAutostart,
     toggleMinimizeToTray,
     pickFilesFolder,

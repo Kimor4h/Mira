@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppShell } from "@/components/layout/AppShell";
 import { ToastStack } from "@/components/motion/ToastStack";
-import { SharingConsentModal } from "@/components/settings/SharingConsentModal";
 import { useDaemonStatus } from "@/hooks/useDaemonStatus";
 import { useDiscovery } from "@/hooks/useDiscovery";
 import { useDoctor } from "@/hooks/useDoctor";
@@ -21,10 +20,6 @@ const MOTION_STORAGE_KEY = "mira.desktop.reduced_motion";
 
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("home");
-  const [pendingQuickConsent, setPendingQuickConsent] = useState<{
-    config: ConfigDto;
-    expectedRevision: string;
-  } | null>(null);
   const [animateDockPop, setAnimateDockPop] = useState(false);
   const [newlyConnectedKeys, setNewlyConnectedKeys] = useState<Set<string>>(
     () => new Set(),
@@ -217,22 +212,11 @@ export function App() {
         return;
       }
 
-      // Enabling or expanding sharing pops the explicit consent modal right over HomePanel.
-      setPendingQuickConsent({ config: next, expectedRevision });
+      // Directly save and authorize sharing on click without a secondary confirmation modal.
+      void settings.saveConfig(next, "explicit_consent", true, expectedRevision);
     },
     [sessionSaved, settings, toasts],
   );
-
-  const handleConfirmQuickConsent = useCallback(async () => {
-    if (!pendingQuickConsent) return;
-    await settings.saveConfig(
-      pendingQuickConsent.config,
-      "explicit_consent",
-      true,
-      pendingQuickConsent.expectedRevision,
-    );
-    setPendingQuickConsent(null);
-  }, [pendingQuickConsent, settings]);
 
   useEffect(() => {
     if (account.notice) {
@@ -330,11 +314,14 @@ export function App() {
             onUpdateDraft={settings.updateDraft}
             onResetDraft={settings.resetDraft}
             onSave={settings.save}
+            onApplySharingPatch={(patch) =>
+              void settings.applySharingPatch(patch, sessionSaved)
+            }
             onToggleAutostart={(enabled) => void settings.toggleAutostart(enabled)}
             onToggleMinimizeToTray={(enabled) =>
               void settings.toggleMinimizeToTray(enabled)
             }
-            onPickFilesFolder={() => void settings.pickFilesFolder()}
+            onPickFilesFolder={() => void settings.pickFilesFolder(sessionSaved)}
           />
         )}
 
@@ -348,14 +335,6 @@ export function App() {
           />
         )}
       </AppShell>
-
-      <SharingConsentModal
-        open={pendingQuickConsent !== null}
-        config={pendingQuickConsent?.config ?? settings.draft}
-        busy={settings.saving}
-        onCancel={() => setPendingQuickConsent(null)}
-        onConfirmAuthorize={() => void handleConfirmQuickConsent()}
-      />
 
       <ToastStack items={toasts.items} onDismiss={toasts.dismiss} />
     </>

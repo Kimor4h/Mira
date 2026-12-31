@@ -904,21 +904,152 @@ describe("daemon status recovery and stop controls", () => {
     );
   });
 
-  it("requires explicit confirmation before authorizing configured sharing", async () => {
+  it("authorizes and enables sharing directly on click without a confirmation modal", async () => {
     await renderSharing(makeDaemon({ sharing_pending: true }), false);
     fireEvent.click(screen.getByRole("button", { name: /图片同步/ }));
     await flushMicrotasks();
-    expect(screen.getByRole("dialog").textContent).toContain("单张 PNG 图片");
-    expect(mockConfigService.save).not.toHaveBeenCalled();
-    const confirm = screen.getByRole("button", { name: /长按确认并授权共享/ });
-    fireEvent.keyDown(confirm, { key: "Enter" });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
-    });
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(mockConfigService.save).toHaveBeenCalledExactlyOnceWith({
       config: sharingConfig,
       expected_revision: "rev-1",
       mode: "explicit_consent",
+      restart_daemon: true,
+    });
+  });
+
+  it("applies clipboard and sub-feature switches immediately in SettingsPage without clicking save", async () => {
+    mockConfigService.load.mockResolvedValue(
+      makeSettings({
+        config: BASE_CONFIG,
+        config_revision: "rev-settings",
+        sharing_authorized: false,
+        daemon_running: true,
+        daemon_state: "running",
+      }),
+    );
+    mockDaemonService.status.mockResolvedValue(makeDaemon({ pid: 42 }));
+    mockConfigService.save
+      .mockResolvedValueOnce({
+        settings: makeSettings({
+          config: { ...BASE_CONFIG, clipboard: true, long_text: true },
+          config_revision: "rev-settings-2",
+          sharing_authorized: true,
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+        daemon_restarted: true,
+        sharing_shutdown_unconfirmed: false,
+        warning: null,
+      })
+      .mockResolvedValueOnce({
+        settings: makeSettings({
+          config: { ...BASE_CONFIG, clipboard: true, long_text: false },
+          config_revision: "rev-settings-3",
+          sharing_authorized: true,
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+        daemon_restarted: true,
+        sharing_shutdown_unconfirmed: false,
+        warning: null,
+      });
+
+    render(<App />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole("button", { name: /更多设置/ }));
+    await flushMicrotasks();
+
+    // Turning on long_text directly enables clipboard + long_text immediately with no save bar or dialog.
+    fireEvent.click(
+      screen.getByRole("switch", { name: "启用实验性长文本同步" }),
+    );
+    await flushMicrotasks();
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+    expect(mockConfigService.save).toHaveBeenNthCalledWith(1, {
+      config: { ...BASE_CONFIG, clipboard: true, long_text: true },
+      expected_revision: "rev-settings",
+      mode: "explicit_consent",
+      restart_daemon: true,
+    });
+
+    // Turning off long_text narrows authorized scope immediately via shrink_consent.
+    fireEvent.click(
+      screen.getByRole("switch", { name: "启用实验性长文本同步" }),
+    );
+    await flushMicrotasks();
+
+    expect(mockConfigService.save).toHaveBeenNthCalledWith(2, {
+      config: { ...BASE_CONFIG, clipboard: true, long_text: false },
+      expected_revision: "rev-settings-2",
+      mode: "shrink_consent",
+      restart_daemon: true,
+    });
+  });
+
+  it("applies picked files folder and folder clear immediately in SettingsPage", async () => {
+    mockConfigService.load.mockResolvedValue(
+      makeSettings({
+        config: BASE_CONFIG,
+        config_revision: "rev-files-1",
+        sharing_authorized: false,
+        daemon_running: true,
+        daemon_state: "running",
+      }),
+    );
+    mockDaemonService.status.mockResolvedValue(makeDaemon({ pid: 42 }));
+    mockConfigService.pickDirectory.mockResolvedValue("D:\\MiraShare");
+    mockConfigService.save
+      .mockResolvedValueOnce({
+        settings: makeSettings({
+          config: { ...BASE_CONFIG, clipboard: true, files: "D:\\MiraShare" },
+          config_revision: "rev-files-2",
+          sharing_authorized: true,
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+        daemon_restarted: true,
+        sharing_shutdown_unconfirmed: false,
+        warning: null,
+      })
+      .mockResolvedValueOnce({
+        settings: makeSettings({
+          config: { ...BASE_CONFIG, clipboard: true, files: null },
+          config_revision: "rev-files-3",
+          sharing_authorized: true,
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+        daemon_restarted: true,
+        sharing_shutdown_unconfirmed: false,
+        warning: null,
+      });
+
+    render(<App />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole("button", { name: /更多设置/ }));
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole("button", { name: "选目录" }));
+    await flushMicrotasks();
+
+    expect(mockConfigService.save).toHaveBeenNthCalledWith(1, {
+      config: { ...BASE_CONFIG, clipboard: true, files: "D:\\MiraShare" },
+      expected_revision: "rev-files-1",
+      mode: "explicit_consent",
+      restart_daemon: true,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭文件共享" }));
+    await flushMicrotasks();
+
+    expect(mockConfigService.save).toHaveBeenNthCalledWith(2, {
+      config: { ...BASE_CONFIG, clipboard: true, files: null },
+      expected_revision: "rev-files-2",
+      mode: "shrink_consent",
       restart_daemon: true,
     });
   });

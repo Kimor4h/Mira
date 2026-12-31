@@ -10,16 +10,14 @@ import {
   Power,
   RotateCcw,
   Save,
-  ShieldCheck,
   Sparkles,
   Sun,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { DetentSlider } from "@/components/motion/DetentSlider";
 import { InkSwitch } from "@/components/motion/InkSwitch";
 import { SlidingSegmented } from "@/components/motion/SlidingSegmented";
-import { SharingConsentModal } from "@/components/settings/SharingConsentModal";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { AppIcon } from "@/components/ui/Icon";
@@ -48,6 +46,9 @@ interface SettingsPageProps {
   onUpdateDraft: (patch: Partial<ConfigDto>) => void;
   onResetDraft: () => void;
   onSave: (mode: SaveMode, restartDaemon: boolean) => Promise<boolean>;
+  onApplySharingPatch: (
+    patch: Partial<Pick<ConfigDto, "clipboard" | "long_text" | "images" | "files">>,
+  ) => void;
   onToggleAutostart: (enabled: boolean) => void;
   onToggleMinimizeToTray: (enabled: boolean) => void;
   onPickFilesFolder: () => void;
@@ -90,12 +91,11 @@ export function SettingsPage({
   onUpdateDraft,
   onResetDraft,
   onSave,
+  onApplySharingPatch,
   onToggleAutostart,
   onToggleMinimizeToTray,
   onPickFilesFolder,
 }: SettingsPageProps) {
-  const [consentOpen, setConsentOpen] = useState(false);
-
   const targetMode: TargetMode = draft.name !== null ? "named" : "auto";
 
   const uniqueDeviceNames = useMemo(() => {
@@ -131,22 +131,16 @@ export function SettingsPage({
   };
 
   const handlePrimarySave = async () => {
-    if (needsAuthorization) {
-      setConsentOpen(true);
-      return;
-    }
-    await onSave("save_only", true);
+    await onSave(needsAuthorization ? "explicit_consent" : "save_only", true);
   };
 
-  const handleConfirmAuthorize = async () => {
-    await onSave("explicit_consent", true);
-    setConsentOpen(false);
-  };
+  const sharingDisabled = saving || loading || snapshot === null;
+  const savedSharing = snapshot?.config ?? draft;
 
-  const sharingBadge = draft.clipboard
-    ? needsAuthorization
-      ? { label: "待授权", tone: "amber" as const }
-      : { label: "已授权", tone: "emerald" as const }
+  const sharingBadge = savedSharing.clipboard
+    ? snapshot?.sharing_authorized
+      ? { label: "已启用", tone: "emerald" as const }
+      : { label: "待生效", tone: "amber" as const }
     : { label: "已关闭", tone: "slate" as const };
 
   const showSaveBar = isDirty || needsAuthorization;
@@ -231,9 +225,9 @@ export function SettingsPage({
                 <Clipboard className="h-3.5 w-3.5" />
               </div>
               <InkSwitch
-                checked={draft.clipboard}
-                onChange={(clipboard) => onUpdateDraft({ clipboard })}
-                disabled={saving}
+                checked={savedSharing.clipboard}
+                onChange={(clipboard) => onApplySharingPatch({ clipboard })}
+                disabled={sharingDisabled}
                 label="启用短文本剪贴板双向同步"
               />
             </div>
@@ -248,21 +242,21 @@ export function SettingsPage({
           </div>
 
           {/* Long text */}
-          <div
-            className={`mira-surface-subtle flex flex-col justify-between gap-2 rounded-xl p-2.5 transition-opacity ${
-              draft.clipboard ? "" : "opacity-60"
-            }`}
-          >
+          <div className="mira-surface-subtle flex flex-col justify-between gap-2 rounded-xl p-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-500/10 text-blue-600 dark:text-blue-400">
                 <FileText className="h-3.5 w-3.5" />
               </div>
               <InkSwitch
-                checked={draft.long_text}
+                checked={savedSharing.long_text}
                 onChange={(long_text) =>
-                  onUpdateDraft({ clipboard: true, long_text })
+                  onApplySharingPatch(
+                    long_text
+                      ? { clipboard: true, long_text: true }
+                      : { long_text: false },
+                  )
                 }
-                disabled={saving || !draft.clipboard}
+                disabled={sharingDisabled}
                 label="启用实验性长文本同步"
               />
             </div>
@@ -277,19 +271,21 @@ export function SettingsPage({
           </div>
 
           {/* Images */}
-          <div
-            className={`mira-surface-subtle flex flex-col justify-between gap-2 rounded-xl p-2.5 transition-opacity ${
-              draft.clipboard ? "" : "opacity-60"
-            }`}
-          >
+          <div className="mira-surface-subtle flex flex-col justify-between gap-2 rounded-xl p-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-500/10 text-blue-600 dark:text-blue-400">
                 <ImageIcon className="h-3.5 w-3.5" />
               </div>
               <InkSwitch
-                checked={draft.images}
-                onChange={(images) => onUpdateDraft({ clipboard: true, images })}
-                disabled={saving || !draft.clipboard}
+                checked={savedSharing.images}
+                onChange={(images) =>
+                  onApplySharingPatch(
+                    images
+                      ? { clipboard: true, images: true }
+                      : { images: false },
+                  )
+                }
+                disabled={sharingDisabled}
                 label="启用实验性单张图片同步"
               />
             </div>
@@ -304,23 +300,19 @@ export function SettingsPage({
           </div>
 
           {/* Files Folder */}
-          <div
-            className={`mira-surface-subtle flex flex-col justify-between gap-2 rounded-xl p-2.5 transition-opacity ${
-              draft.clipboard ? "" : "opacity-60"
-            }`}
-          >
+          <div className="mira-surface-subtle flex flex-col justify-between gap-2 rounded-xl p-2.5">
             <div className="flex items-center justify-between gap-1.5">
               <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-500/10 text-blue-600 dark:text-blue-400">
                 <FolderOpen className="h-3.5 w-3.5" />
               </div>
               <div className="flex items-center gap-1">
-                {draft.files && (
+                {savedSharing.files && (
                   <button
                     type="button"
                     title="关闭文件共享"
                     aria-label="关闭文件共享"
-                    onClick={() => onUpdateDraft({ files: null })}
-                    disabled={saving}
+                    onClick={() => onApplySharingPatch({ files: null })}
+                    disabled={sharingDisabled}
                     className="mira-pressable flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-[var(--mira-text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
                   >
                     <X className="h-3.5 w-3.5" />
@@ -329,10 +321,10 @@ export function SettingsPage({
                 <button
                   type="button"
                   onClick={onPickFilesFolder}
-                  disabled={saving || !draft.clipboard}
+                  disabled={sharingDisabled}
                   className="mira-pressable cursor-pointer rounded-lg border border-[var(--mira-border-strong)] bg-[var(--mira-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mira-text)] hover:border-blue-500/40 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {draft.files ? "更换" : "选目录"}
+                  {savedSharing.files ? "更换" : "选目录"}
                 </button>
               </div>
             </div>
@@ -341,10 +333,10 @@ export function SettingsPage({
                 文件目录
               </div>
               <div
-                title={draft.files ?? undefined}
+                title={savedSharing.files ?? undefined}
                 className="truncate text-[10px] text-[var(--mira-text-muted)]"
               >
-                {folderDisplayName(draft.files)}
+                {folderDisplayName(savedSharing.files)}
               </div>
             </div>
           </div>
@@ -449,11 +441,11 @@ export function SettingsPage({
         </div>
       </div>
 
-      {/* Inline Save / Authorize Bar (no overlap, no scroll needed) */}
+      {/* Inline Save Bar (no overlap, no scroll needed) */}
       {showSaveBar && (
         <div className="mira-toast-enter mira-surface flex items-center justify-between gap-2 rounded-2xl px-3 py-2">
           <span className="text-xs font-medium text-[var(--mira-text-secondary)]">
-            {needsAuthorization ? "共享范围需确认授权" : "有未保存的配置"}
+            {isDirty ? "有未保存的配置" : "共享配置待生效"}
           </span>
           <div className="flex items-center gap-1.5">
             {isDirty && (
@@ -470,29 +462,15 @@ export function SettingsPage({
             <Button
               variant="primary"
               size="sm"
-              icon={
-                needsAuthorization ? (
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                ) : (
-                  <Save className="h-3.5 w-3.5" />
-                )
-              }
+              icon={<Save className="h-3.5 w-3.5" />}
               onClick={() => void handlePrimarySave()}
               disabled={loading || saving}
             >
-              {saving ? "保存中" : needsAuthorization ? "保存并授权" : "保存"}
+              {saving ? "保存中" : isDirty ? "保存" : "立即启用"}
             </Button>
           </div>
         </div>
       )}
-
-      <SharingConsentModal
-        open={consentOpen}
-        config={draft}
-        busy={saving}
-        onCancel={() => setConsentOpen(false)}
-        onConfirmAuthorize={() => void handleConfirmAuthorize()}
-      />
     </div>
   );
 }

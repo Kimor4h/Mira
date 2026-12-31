@@ -8,9 +8,12 @@ use serde_json::Value;
 use sha1::{Digest, Sha1};
 use std::{
     io,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use ureq::{
     Agent,
@@ -155,7 +158,15 @@ fn agent() -> Agent {
 
 // Keep raw HTTP errors, server messages and signed URLs out of CLI output.
 fn request(client: &Agent, url: &str, sign: Option<&str>, timeout: Duration) -> io::Result<Reply> {
-    let mut req = client.get(url);
+    let mut req = client.get(url).header("Cache-Control", "no-cache");
+    if url == START {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .to_string();
+        req = req.query("_dc", &now_ms).header("Pragma", "no-cache");
+    }
     if let Some(value) = sign {
         req = req.query("clientSign", value);
     }
@@ -328,7 +339,10 @@ fn sleep_cancelable(duration: Duration, cancel: &AtomicBool) -> io::Result<()> {
 }
 
 const DEFAULT_POLL_SLICE: Duration = Duration::from_secs(50);
+#[cfg(test)]
 const CANCELABLE_POLL_SLICE: Duration = Duration::from_secs(3);
+const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const PRECONNECT_HEAD_START: Duration = Duration::from_millis(300);
 
 fn poll_login(reply: io::Result<Reply>, cancel: &AtomicBool) -> io::Result<Option<Value>> {
     match &reply {
@@ -341,6 +355,75 @@ fn poll_login(reply: io::Result<Reply>, cancel: &AtomicBool) -> io::Result<Optio
     }
     let (code, data) = decode(&reply?)?;
     Ok((code == 0).then_some(data))
+}
+
+fn poll_backoff(reply: &io::Result<Reply>) -> Duration {
+    match reply {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Duration::ZERO,
+        Ok(Reply {
+            status: 204 | 408 | 504,
+            ..
+        }) => Duration::ZERO,
+        _ => Duration::from_secs(1),
+    }
+}
+
+fn spawn_request(
+    client: &Agent,
+    url: &str,
+    sign: Option<&str>,
+    timeout: Duration,
+) -> io::Result<mpsc::Receiver<io::Result<Reply>>> {
+    let client = client.clone();
+    let url = Zeroizing::new(url.to_owned());
+    let sign = sign.map(|value| Zeroizing::new(value.to_owned()));
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("mira-account-http".into())
+        .spawn(move || {
+            let result = request(&client, &url, sign.as_deref().map(String::as_str), timeout);
+            let _ = tx.send(result);
+        })
+        .map_err(|_| io::Error::other("无法启动账号网络请求线程"))?;
+    Ok(rx)
+}
+
+fn recv_cancelable(
+    rx: &mpsc::Receiver<io::Result<Reply>>,
+    cancel: &AtomicBool,
+) -> io::Result<Reply> {
+    loop {
+        check_cancelled(cancel)?;
+        match rx.recv_timeout(CANCEL_CHECK_INTERVAL) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("小米账号服务请求意外中断"));
+            }
+        }
+    }
+}
+
+fn recv_brief(
+    rx: &mpsc::Receiver<io::Result<Reply>>,
+    wait: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<Option<io::Result<Reply>>> {
+    let until = Instant::now() + wait;
+    loop {
+        check_cancelled(cancel)?;
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(result) => return Ok(Some(result)),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok(Some(Err(io::Error::other("小米账号服务请求意外中断"))));
+            }
+        }
+    }
 }
 
 fn sign_in(
@@ -365,15 +448,103 @@ fn sign_in(
             return Err(io::Error::other(EXPIRED));
         }
         let result = get(&qr.poll, None, poll_slice.min(budget));
+        let backoff = poll_backoff(&result);
         if let Some(data) = poll_login(result, cancel)? {
             break data;
         }
-        sleep_cancelable(remaining().min(Duration::from_secs(1)), cancel)?;
+        if !backoff.is_zero() {
+            sleep_cancelable(remaining().min(backoff), cancel)?;
+        }
     };
     if remaining().is_zero() {
         return Err(io::Error::other(EXPIRED));
     }
     let session = redeem(&authorization, get)?;
+    check_cancelled(cancel)?;
+    let encoded = serde_json::to_vec(&session).map_err(|_| io::Error::other(INVALID))?;
+    store
+        .set_secret(&Zeroizing::new(encoded))
+        .map_err(|_| io::Error::other(VAULT))
+}
+
+type SpawnGet<'a> =
+    dyn FnMut(&str, Option<&str>, Duration) -> io::Result<mpsc::Receiver<io::Result<Reply>>> + 'a;
+
+/// Cancelable QR sign-in that holds full-length long-poll requests open (avoiding short
+/// disconnect/reconnect churn) and starts the initial long-poll slightly before displaying the QR
+/// so cold DNS/TLS handshakes do not race against an immediate phone scan.
+fn sign_in_cancelable(
+    store: &Entry,
+    wait: Duration,
+    poll_slice: Duration,
+    head_start: Duration,
+    cancel: &AtomicBool,
+    show: impl FnOnce(&str, Duration) -> io::Result<()>,
+    spawn_get: &mut SpawnGet<'_>,
+) -> io::Result<()> {
+    check_cancelled(cancel)?;
+    let start_rx = spawn_get(START, None, REQUEST_LIMIT)?;
+    let qr = challenge(&recv_cancelable(&start_rx, cancel)?)?;
+    check_cancelled(cancel)?;
+
+    let lifetime = qr.lifetime.min(wait);
+    let end = Instant::now() + lifetime;
+    let remaining = || end.saturating_duration_since(Instant::now());
+
+    // Begin attaching to the long-polling endpoint before displaying the QR code so that on cold
+    // starts the server-side listener is already active when the user scans immediately.
+    let mut initial_rx = Some(spawn_get(&qr.poll, None, poll_slice.min(lifetime))?);
+    let mut early_result = None;
+    if !head_start.is_zero()
+        && let Some(rx) = initial_rx.as_ref()
+        && let Some(result) = recv_brief(rx, head_start.min(lifetime), cancel)?
+    {
+        initial_rx = None;
+        early_result = Some(result);
+    }
+
+    let mut authorization = None;
+    if let Some(result) = early_result
+        && let Some(data) = poll_login(result, cancel)?
+    {
+        authorization = Some(data);
+    }
+
+    if authorization.is_none() {
+        check_cancelled(cancel)?;
+        show(&qr.login, lifetime)?;
+    }
+
+    let authorization = match authorization {
+        Some(data) => data,
+        None => loop {
+            check_cancelled(cancel)?;
+            let budget = remaining();
+            if budget.is_zero() {
+                return Err(io::Error::other(EXPIRED));
+            }
+            let rx = match initial_rx.take() {
+                Some(rx) => rx,
+                None => spawn_get(&qr.poll, None, poll_slice.min(budget))?,
+            };
+            let result = recv_cancelable(&rx, cancel);
+            let backoff = poll_backoff(&result);
+            if let Some(data) = poll_login(result, cancel)? {
+                break data;
+            }
+            if !backoff.is_zero() {
+                sleep_cancelable(remaining().min(backoff), cancel)?;
+            }
+        },
+    };
+
+    if remaining().is_zero() {
+        return Err(io::Error::other(EXPIRED));
+    }
+    let session = redeem(&authorization, &mut |url, sign, limit| {
+        let rx = spawn_get(url, sign, limit)?;
+        recv_cancelable(&rx, cancel)
+    })?;
     check_cancelled(cancel)?;
     let encoded = serde_json::to_vec(&session).map_err(|_| io::Error::other(INVALID))?;
     store
@@ -398,19 +569,21 @@ pub fn login(
     )
 }
 
-/// Like [`login`], but uses short polling slices and aborts cleanly when `cancel` is set to `true`.
+/// Like [`login`], but holds full-length long-poll requests open on a helper thread so
+/// cancellation aborts promptly without chopping long-polling into 3-second disconnects.
 pub fn login_cancelable(
     timeout: Option<Duration>,
     cancel: &AtomicBool,
     show: impl FnOnce(&str, Duration) -> io::Result<()>,
 ) -> io::Result<()> {
     let client = agent();
-    sign_in(
+    sign_in_cancelable(
         &entry()?,
         timeout.unwrap_or(MAX_AGE),
-        CANCELABLE_POLL_SLICE,
+        DEFAULT_POLL_SLICE,
+        PRECONNECT_HEAD_START,
         cancel,
         show,
-        &mut |url, sign, limit| request(&client, url, sign, limit),
+        &mut |url, sign, limit| spawn_request(&client, url, sign, limit),
     )
 }
