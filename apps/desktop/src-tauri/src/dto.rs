@@ -2,7 +2,7 @@
 use mira::{
     BleScanMode, Device, Report,
     account::cert,
-    control::{Config, Phase, Status},
+    control::{Config, Phase, Status, SyncActivity, SyncActivityKind},
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -23,6 +23,40 @@ impl From<Device> for DeviceDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SyncActivityDto {
+    pub seq: u64,
+    pub kind: SyncActivityKind,
+    pub bytes: Option<usize>,
+    pub unix_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncActivityEventDto {
+    pub pid: Option<u32>,
+    #[serde(flatten)]
+    pub activity: SyncActivityDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrayFeedbackDto {
+    pub tone: &'static str,
+    pub title: String,
+    pub detail: String,
+    pub sharing_shutdown_unconfirmed: bool,
+}
+
+impl From<SyncActivity> for SyncActivityDto {
+    fn from(activity: SyncActivity) -> Self {
+        Self {
+            seq: activity.seq,
+            kind: activity.kind,
+            bytes: activity.bytes,
+            unix_secs: activity.unix_secs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DaemonSnapshot {
     pub pid: Option<u32>,
     pub state: Phase,
@@ -35,6 +69,7 @@ pub struct DaemonSnapshot {
     pub files: bool,
     pub daemon_exe_found: bool,
     pub configured_name: Option<String>,
+    pub activities: Vec<SyncActivityDto>,
 }
 
 impl DaemonSnapshot {
@@ -51,6 +86,11 @@ impl DaemonSnapshot {
             files: status.files,
             daemon_exe_found,
             configured_name: config.name.clone(),
+            activities: status
+                .activities
+                .into_iter()
+                .map(SyncActivityDto::from)
+                .collect(),
         }
     }
 }
@@ -228,6 +268,7 @@ pub struct SettingsSnapshotDto {
     pub daemon_running: bool,
     pub daemon_state: DaemonRuntimeState,
     pub minimize_to_tray: bool,
+    pub notifications_enabled: bool,
     pub tray_available: bool,
 }
 

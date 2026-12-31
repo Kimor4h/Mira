@@ -11,9 +11,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn default_notifications_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DesktopPreferences {
     minimize_to_tray: bool,
+    #[serde(default = "default_notifications_enabled")]
+    notifications_enabled: bool,
 }
 
 #[derive(Default)]
@@ -34,6 +40,7 @@ pub struct AppState {
     login: Mutex<LoginSlot>,
     login_idle: Condvar,
     minimize_to_tray: AtomicBool,
+    notifications_enabled: AtomicBool,
     tray_available: AtomicBool,
     preferences_path: Mutex<Option<PathBuf>>,
 }
@@ -46,6 +53,7 @@ impl Default for AppState {
             // On Windows, minimize to tray by default; on Linux/Wayland (e.g. Niri),
             // let window close exit the UI cleanly unless the user opts in.
             minimize_to_tray: AtomicBool::new(cfg!(windows)),
+            notifications_enabled: AtomicBool::new(true),
             tray_available: AtomicBool::new(false),
             preferences_path: Mutex::new(None),
         }
@@ -89,6 +97,8 @@ impl AppState {
         if let Some(prefs) = load_preferences(&path) {
             self.minimize_to_tray
                 .store(prefs.minimize_to_tray, Ordering::Relaxed);
+            self.notifications_enabled
+                .store(prefs.notifications_enabled, Ordering::Relaxed);
         }
         *preferences_path = Some(path);
     }
@@ -113,10 +123,30 @@ impl AppState {
                 path,
                 &DesktopPreferences {
                     minimize_to_tray: enabled,
+                    notifications_enabled: self.notifications_enabled.load(Ordering::Relaxed),
                 },
             )?;
         }
         self.minimize_to_tray.store(enabled, Ordering::Relaxed);
+        Ok(enabled)
+    }
+
+    pub fn notifications_enabled(&self) -> bool {
+        self.notifications_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_notifications_enabled(&self, enabled: bool) -> io::Result<bool> {
+        let preferences_path = self.preferences_path.lock().unwrap();
+        if let Some(path) = preferences_path.as_deref() {
+            save_preferences(
+                path,
+                &DesktopPreferences {
+                    minimize_to_tray: self.minimize_to_tray.load(Ordering::Relaxed),
+                    notifications_enabled: enabled,
+                },
+            )?;
+        }
+        self.notifications_enabled.store(enabled, Ordering::Relaxed);
         Ok(enabled)
     }
 

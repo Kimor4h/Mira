@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Clipboard,
   Cpu,
+  ExternalLink,
   FileText,
   FolderOpen,
   Image as ImageIcon,
@@ -15,6 +16,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Tablet,
 } from "lucide-react";
 import miraLogo from "@/assets/mira-logo.png";
@@ -28,11 +30,13 @@ import {
   isDaemonToggleDisabled,
 } from "@/lib/daemonState";
 import {
+  describeSyncActivity,
   phaseMeta,
   type ConfigDto,
   type DaemonSnapshot,
   type DeviceDto,
   type NavTab,
+  type SyncActivityDto,
 } from "@/types/mira";
 
 export type SharingToggle = "clipboard" | "long_text" | "images";
@@ -55,6 +59,8 @@ interface HomePanelProps {
   onRestartDaemon: () => void;
   onSwitchMode: (mode: "auto" | "named") => void;
   onQuickToggleSharing: (kind: SharingToggle, enabled: boolean) => void;
+  latestActivity?: SyncActivityDto | null;
+  onOpenFilesFolder?: () => void;
   onScan: () => void;
   onNavigate: (tab: NavTab) => void;
 }
@@ -110,6 +116,8 @@ export function HomePanel({
   onRestartDaemon,
   onSwitchMode,
   onQuickToggleSharing,
+  latestActivity = null,
+  onOpenFilesFolder,
   onScan,
   onNavigate,
 }: HomePanelProps) {
@@ -410,6 +418,54 @@ export function HomePanel({
           )}
         </div>
       </div>
+
+      {/* Row 3.5: Subtle Latest Sync Activity Strip (only shown after a sync event) */}
+      {running && latestActivity && (() => {
+        const info = describeSyncActivity(latestActivity);
+        const timeStr = new Intl.DateTimeFormat("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+        }).format(new Date(latestActivity.unix_secs * 1000));
+        const showOpenFolder =
+          latestActivity.kind === "file_received" &&
+          Boolean(config.files) &&
+          Boolean(onOpenFilesFolder);
+        return (
+          <div className="mira-surface flex items-center justify-between gap-2 rounded-2xl px-3 py-2 text-[11px]">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${
+                  info.tone === "error"
+                    ? "bg-amber-500/12 text-amber-600 dark:text-amber-400"
+                    : "bg-blue-500/10 text-blue-600 dark:text-blue-400"
+                }`}
+              >
+                <AppIcon icon={Sparkles} className="h-3.5 w-3.5" />
+              </span>
+              <div className="min-w-0">
+                <div className="truncate font-medium text-[var(--mira-text)]">
+                  {info.title}
+                </div>
+                {info.detail && (
+                  <div className="truncate text-[10px] text-[var(--mira-text-muted)]">
+                    {timeStr} · {info.detail}
+                  </div>
+                )}
+              </div>
+            </div>
+            {showOpenFolder && (
+              <button
+                type="button"
+                onClick={onOpenFilesFolder}
+                className="mira-pressable inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--mira-border-strong)] bg-[var(--mira-surface-subtle)] px-2 py-1 text-[10px] font-medium text-[var(--mira-text)] hover:border-blue-500/40"
+              >
+                <ExternalLink className="h-3 w-3" />
+                <span>打开目录</span>
+              </button>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Row 4: 4-Column Circular Quick-Action Grid (mirrors HyperOS icon grid) */}
       <div className="grid grid-cols-4 gap-x-2 gap-y-3.5 pt-1">

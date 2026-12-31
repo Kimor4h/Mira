@@ -4,6 +4,7 @@ use crate::{
     dto::DaemonSnapshot,
     error::{CommandError, CommandResult},
     state::AppState,
+    tray,
 };
 use mira::control::{self, Config, Status};
 use std::time::Duration;
@@ -27,8 +28,9 @@ pub async fn daemon_status() -> CommandResult<DaemonSnapshot> {
 
 #[tauri::command]
 pub async fn daemon_start(app: AppHandle) -> CommandResult<DaemonSnapshot> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if !app
+    let handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        if !handle
             .state::<AppState>()
             .cancel_and_wait_login_idle(Duration::from_secs(6))
         {
@@ -42,27 +44,39 @@ pub async fn daemon_start(app: AppHandle) -> CommandResult<DaemonSnapshot> {
         Ok(snapshot_from(status, true))
     })
     .await
-    .map_err(|_| CommandError::new("internal", "后台启动任务中断"))?
+    .map_err(|_| CommandError::new("internal", "后台启动任务中断"))?;
+    if result.is_ok() {
+        tray::refresh_now(&app);
+    }
+    result
 }
 
 #[tauri::command]
-pub async fn daemon_stop() -> CommandResult<DaemonSnapshot> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn daemon_stop(app: AppHandle) -> CommandResult<DaemonSnapshot> {
+    let result = tauri::async_runtime::spawn_blocking(|| {
         let status = control::stop().map_err(CommandError::from)?;
         let daemon_exe_found = daemon_exe::is_available_cached();
         Ok(snapshot_from(status, daemon_exe_found))
     })
     .await
-    .map_err(|_| CommandError::new("internal", "后台停止任务中断"))?
+    .map_err(|_| CommandError::new("internal", "后台停止任务中断"))?;
+    if result.is_ok() {
+        tray::refresh_now(&app);
+    }
+    result
 }
 
 #[tauri::command]
-pub async fn daemon_restart() -> CommandResult<DaemonSnapshot> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn daemon_restart(app: AppHandle) -> CommandResult<DaemonSnapshot> {
+    let result = tauri::async_runtime::spawn_blocking(|| {
         let exe = daemon_exe::resolve().map_err(CommandError::from)?;
         let status = control::restart_with(&exe).map_err(CommandError::from)?;
         Ok(snapshot_from(status, true))
     })
     .await
-    .map_err(|_| CommandError::new("internal", "后台重启任务中断"))?
+    .map_err(|_| CommandError::new("internal", "后台重启任务中断"))?;
+    if result.is_ok() {
+        tray::refresh_now(&app);
+    }
+    result
 }

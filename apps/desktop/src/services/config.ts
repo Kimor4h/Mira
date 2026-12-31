@@ -14,6 +14,9 @@ export const configService = {
     invokeCommand<boolean>("autostart_set", { enabled }),
   setMinimizeToTray: (enabled: boolean) =>
     invokeCommand<boolean>("window_tray_behavior_set", { enabled }),
+  setNotificationsEnabled: (enabled: boolean) =>
+    invokeCommand<boolean>("notifications_enabled_set", { enabled }),
+  openFilesFolder: () => invokeCommand<void>("open_files_folder"),
   pickDirectory: async (defaultPath?: string | null): Promise<string | null> => {
     if (!isTauriRuntime()) {
       throw {

@@ -148,6 +148,31 @@ pub enum Phase {
     Stopped,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncActivityKind {
+    TextSent,
+    TextReceived,
+    ImageSent,
+    ImageReceived,
+    FileSent,
+    FileReceived,
+    InboxFull,
+    Unsupported,
+    Failed,
+}
+
+/// Desensitized sync event metadata safe to cross the local IPC boundary.
+/// Never carries clipboard text, filenames, device addresses, or peer-supplied strings.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct SyncActivity {
+    pub seq: u64,
+    pub kind: SyncActivityKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
+    pub unix_secs: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Status {
     pub pid: Option<u32>,
@@ -165,6 +190,8 @@ pub struct Status {
     pub images: bool,
     #[serde(default)]
     pub files: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activities: Vec<SyncActivity>,
 }
 
 impl Status {
@@ -179,6 +206,7 @@ impl Status {
             long_text: false,
             images: false,
             files: false,
+            activities: Vec::new(),
         }
     }
 }

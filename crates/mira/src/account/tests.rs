@@ -250,6 +250,258 @@ fn cancel_flag_aborts_before_start_during_poll_and_before_saving() {
 }
 
 #[test]
+fn cancelable_sign_in_prestarts_long_poll_before_show_and_reuses_it() {
+    use std::sync::{Arc, Mutex};
+
+    let store = vault();
+    let cancel = AtomicBool::new(false);
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let poll_tx_slot = Arc::new(Mutex::new(None::<mpsc::SyncSender<io::Result<Reply>>>));
+
+    let events_for_show = Arc::clone(&events);
+    let poll_tx_for_show = Arc::clone(&poll_tx_slot);
+    let events_for_spawn = Arc::clone(&events);
+    let poll_tx_for_spawn = Arc::clone(&poll_tx_slot);
+
+    let mut step = 0usize;
+    sign_in_cancelable(
+        &store,
+        MAX_AGE,
+        DEFAULT_POLL_SLICE,
+        Duration::from_millis(20),
+        &cancel,
+        |url, duration| {
+            assert_eq!(url, "https://account.xiaomi.com/qr?example=1");
+            assert!(duration <= MAX_AGE && duration > MAX_AGE - Duration::from_secs(1));
+            events_for_show.lock().unwrap().push("show");
+            // Complete the already in-flight long-poll right after QR is displayed.
+            poll_tx_for_show
+                .lock()
+                .unwrap()
+                .take()
+                .expect("initial long-poll must already be started before show")
+                .send(Ok(json_reply(grant())))
+                .unwrap();
+            Ok(())
+        },
+        &mut |url, sign, limit| {
+            step += 1;
+            let (tx, rx) = mpsc::sync_channel(1);
+            match step {
+                1 => {
+                    assert_eq!(url, START);
+                    assert_eq!(limit, REQUEST_LIMIT);
+                    events_for_spawn.lock().unwrap().push("start");
+                    tx.send(Ok(start())).unwrap();
+                }
+                2 => {
+                    assert_eq!(url, "https://c.account.xiaomi.com/poll?example=2");
+                    assert!(sign.is_none());
+                    assert_eq!(limit, DEFAULT_POLL_SLICE);
+                    events_for_spawn.lock().unwrap().push("poll");
+                    *poll_tx_for_spawn.lock().unwrap() = Some(tx);
+                }
+                3 => {
+                    assert_eq!(url, "https://sts-idm.api.io.mi.com/sts?example=3");
+                    assert!(sign.is_some());
+                    events_for_spawn.lock().unwrap().push("redeem");
+                    tx.send(Ok(Reply {
+                        status: 200,
+                        body: vec![],
+                        token: Some("test-token=".into()),
+                    }))
+                    .unwrap();
+                }
+                _ => panic!("unexpected extra request {step}: {url}"),
+            }
+            Ok(rx)
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["start", "poll", "show", "redeem"]
+    );
+    assert_eq!(load(&store).unwrap().unwrap().user_id, "456");
+}
+
+#[test]
+fn cancelable_sign_in_aborts_promptly_while_long_poll_is_blocking() {
+    use std::sync::Arc;
+
+    let store = vault();
+    store.set_secret(b"previous session").unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+
+    let started = Instant::now();
+    let mut step = 0usize;
+    let err = sign_in_cancelable(
+        &store,
+        MAX_AGE,
+        DEFAULT_POLL_SLICE,
+        Duration::from_millis(20),
+        &cancel,
+        |_, _| {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                cancel_trigger.store(true, Ordering::Relaxed);
+            });
+            Ok(())
+        },
+        &mut |url, _, limit| {
+            step += 1;
+            let (tx, rx) = mpsc::sync_channel(1);
+            match step {
+                1 => {
+                    assert_eq!(url, START);
+                    tx.send(Ok(start())).unwrap();
+                }
+                2 => {
+                    assert_eq!(limit, DEFAULT_POLL_SLICE);
+                    // Hold sender open without replying to simulate a 50s hanging long-poll.
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_secs(2));
+                        drop(tx);
+                    });
+                }
+                _ => panic!("unexpected request after cancellation"),
+            }
+            Ok(rx)
+        },
+    )
+    .unwrap_err();
+
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cancelable long-poll took too long to abort: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(store.get_secret().unwrap(), b"previous session");
+}
+
+#[test]
+fn cancelable_sign_in_fails_fast_if_initial_long_poll_errors_before_show() {
+    let store = vault();
+    let cancel = AtomicBool::new(false);
+    let mut step = 0usize;
+    let err = sign_in_cancelable(
+        &store,
+        MAX_AGE,
+        DEFAULT_POLL_SLICE,
+        Duration::from_millis(50),
+        &cancel,
+        |_, _| panic!("must not show QR when initial long-poll fails immediately"),
+        &mut |url, _, _| {
+            step += 1;
+            let (tx, rx) = mpsc::sync_channel(1);
+            match step {
+                1 => {
+                    assert_eq!(url, START);
+                    tx.send(Ok(start())).unwrap();
+                }
+                2 => {
+                    tx.send(Err(io::Error::other("network down"))).unwrap();
+                }
+                _ => panic!("unexpected extra request"),
+            }
+            Ok(rx)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "network down");
+}
+
+#[test]
+fn fast_transient_poll_statuses_back_off_instead_of_spinning() {
+    for status in [204u16, 408, 504] {
+        let fast_reply = Ok(Reply {
+            status,
+            body: vec![],
+            token: None,
+        });
+        assert_eq!(
+            poll_backoff(&fast_reply, Duration::from_millis(50)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            poll_backoff(&fast_reply, Duration::from_secs(2)),
+            Duration::ZERO
+        );
+    }
+    let timeout_err: io::Result<Reply> = Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+    assert_eq!(
+        poll_backoff(&timeout_err, Duration::from_millis(500)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        poll_backoff(&timeout_err, Duration::from_secs(2)),
+        Duration::ZERO
+    );
+
+    // End-to-end check: fast 504 in sign_in backs off instead of tight-looping.
+    let store = vault();
+    let cancel = AtomicBool::new(false);
+    let mut sync_polls = 0usize;
+    let err = sign_in(
+        &store,
+        Duration::from_millis(120),
+        DEFAULT_POLL_SLICE,
+        &cancel,
+        |_, _| Ok(()),
+        &mut |url, _, _| {
+            if url == START {
+                Ok(start())
+            } else {
+                sync_polls += 1;
+                Ok(Reply {
+                    status: 504,
+                    body: vec![],
+                    token: None,
+                })
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), EXPIRED);
+    assert_eq!(sync_polls, 1);
+
+    // End-to-end check: fast 408/204 in sign_in_cancelable backs off instead of spawning a storm.
+    let mut async_polls = 0usize;
+    let err = sign_in_cancelable(
+        &store,
+        Duration::from_millis(120),
+        DEFAULT_POLL_SLICE,
+        Duration::from_millis(20),
+        &cancel,
+        |_, left| {
+            assert!(left <= Duration::from_millis(120));
+            Ok(())
+        },
+        &mut |url, _, _| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            if url == START {
+                tx.send(Ok(start())).unwrap();
+            } else {
+                async_polls += 1;
+                tx.send(Ok(Reply {
+                    status: if async_polls == 1 { 408 } else { 204 },
+                    body: vec![],
+                    token: None,
+                }))
+                .unwrap();
+            }
+            Ok(rx)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), EXPIRED);
+    assert_eq!(async_polls, 1);
+}
+
+#[test]
 fn token_exchange_rejects_redirects_missing_tokens_and_injection() {
     for (status, token) in [
         (302, Some("redirect")),

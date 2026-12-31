@@ -17,6 +17,35 @@ export interface DeviceDto {
   device_type: number;
 }
 
+export type SyncActivityKind =
+  | "text_sent"
+  | "text_received"
+  | "image_sent"
+  | "image_received"
+  | "file_sent"
+  | "file_received"
+  | "inbox_full"
+  | "unsupported"
+  | "failed";
+
+export interface SyncActivityDto {
+  seq: number;
+  kind: SyncActivityKind;
+  bytes: number | null;
+  unix_secs: number;
+}
+
+export interface SyncActivityEventDto extends SyncActivityDto {
+  pid?: number | null;
+}
+
+export interface TrayFeedbackDto {
+  tone: "success" | "error" | "info";
+  title: string;
+  detail: string;
+  sharing_shutdown_unconfirmed: boolean;
+}
+
 export interface DaemonSnapshot {
   pid: number | null;
   state: DaemonPhase;
@@ -29,6 +58,7 @@ export interface DaemonSnapshot {
   files: boolean;
   daemon_exe_found: boolean;
   configured_name: string | null;
+  activities?: SyncActivityDto[];
 }
 
 export interface DiscoveryReportDto {
@@ -105,6 +135,7 @@ export interface SettingsSnapshotDto {
   daemon_running: boolean;
   daemon_state: DaemonRuntimeState;
   minimize_to_tray: boolean;
+  notifications_enabled?: boolean;
   tray_available: boolean;
 }
 
@@ -192,4 +223,85 @@ export function formatUnixTimestamp(unixSecs: number | null): string {
     hour: "2-digit",
     minute: "2-digit",
   }).format(new Date(unixSecs * 1000));
+}
+
+export function formatBytesLabel(bytes: number | null): string | null {
+  if (bytes === null || !Number.isFinite(bytes)) return null;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
+export function describeSyncActivity(activity: SyncActivityDto): {
+  title: string;
+  detail?: string;
+  tone: "success" | "info" | "error";
+  notifyInApp: boolean;
+} {
+  const size = formatBytesLabel(activity.bytes);
+  switch (activity.kind) {
+    case "text_received":
+      return {
+        title: "已收到剪贴板文本",
+        detail: size ? `跨设备文本已写入剪贴板（${size}）` : "跨设备文本已写入剪贴板",
+        tone: "success",
+        notifyInApp: true,
+      };
+    case "text_sent":
+      return {
+        title: "已发送剪贴板文本",
+        detail: size ? `已同步至已连接设备（${size}）` : "已同步至已连接设备",
+        tone: "info",
+        notifyInApp: false,
+      };
+    case "image_received":
+      return {
+        title: "已收到剪贴板图片",
+        detail: size ? `PNG 图片已写入剪贴板（${size}）` : "PNG 图片已写入剪贴板",
+        tone: "success",
+        notifyInApp: true,
+      };
+    case "image_sent":
+      return {
+        title: "已发送剪贴板图片",
+        detail: size ? `PNG 图片已同步（${size}）` : "PNG 图片已同步",
+        tone: "info",
+        notifyInApp: false,
+      };
+    case "file_received":
+      return {
+        title: "已收到共享文件",
+        detail: size ? `已保存至共享目录（${size}）` : "已保存至共享目录",
+        tone: "success",
+        notifyInApp: true,
+      };
+    case "file_sent":
+      return {
+        title: "已发送共享文件",
+        detail: size ? `文件已发送至设备（${size}）` : "文件已发送至设备",
+        tone: "info",
+        notifyInApp: false,
+      };
+    case "inbox_full":
+      return {
+        title: "文件接收目录已满",
+        detail: "共享目录已有 32 个 Mira 子目录，请清理后继续接收。",
+        tone: "error",
+        notifyInApp: true,
+      };
+    case "unsupported":
+      return {
+        title: "部分剪贴板内容未同步",
+        detail: "内容超出当前已开启范围或格式暂不支持。",
+        tone: "info",
+        notifyInApp: false,
+      };
+    case "failed":
+      return {
+        title: "剪贴板同步未完成",
+        detail: "本次跨设备传输失败，请检查设备连接状态。",
+        tone: "error",
+        notifyInApp: true,
+      };
+  }
 }

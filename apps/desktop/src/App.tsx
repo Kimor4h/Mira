@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppShell } from "@/components/layout/AppShell";
 import { ToastStack } from "@/components/motion/ToastStack";
-import { SharingConsentModal } from "@/components/settings/SharingConsentModal";
 import { useDaemonStatus } from "@/hooks/useDaemonStatus";
 import { useDiscovery } from "@/hooks/useDiscovery";
 import { useDoctor } from "@/hooks/useDoctor";
@@ -15,16 +14,20 @@ import { DevicesPage } from "@/pages/DevicesPage";
 import { DoctorPage } from "@/pages/DoctorPage";
 import { HomePanel, type SharingToggle } from "@/pages/HomePanel";
 import { SettingsPage } from "@/pages/SettingsPage";
-import type { ConfigDto, NavTab } from "@/types/mira";
+import { daemonService } from "@/services/daemon";
+import {
+  describeSyncActivity,
+  type ConfigDto,
+  type NavTab,
+  type SyncActivityEventDto,
+} from "@/types/mira";
 
 const MOTION_STORAGE_KEY = "mira.desktop.reduced_motion";
 
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("home");
-  const [pendingQuickConsent, setPendingQuickConsent] = useState<{
-    config: ConfigDto;
-    expectedRevision: string;
-  } | null>(null);
+  const [liveActivity, setLiveActivity] =
+    useState<SyncActivityEventDto | null>(null);
   const [animateDockPop, setAnimateDockPop] = useState(false);
   const [newlyConnectedKeys, setNewlyConnectedKeys] = useState<Set<string>>(
     () => new Set(),
@@ -217,22 +220,113 @@ export function App() {
         return;
       }
 
-      // Enabling or expanding sharing pops the explicit consent modal right over HomePanel.
-      setPendingQuickConsent({ config: next, expectedRevision });
+      // Directly save and authorize sharing on click without a secondary confirmation modal.
+      void settings.saveConfig(next, "explicit_consent", true, expectedRevision);
     },
     [sessionSaved, settings, toasts],
   );
 
-  const handleConfirmQuickConsent = useCallback(async () => {
-    if (!pendingQuickConsent) return;
-    await settings.saveConfig(
-      pendingQuickConsent.config,
-      "explicit_consent",
-      true,
-      pendingQuickConsent.expectedRevision,
-    );
-    setPendingQuickConsent(null);
-  }, [pendingQuickConsent, settings]);
+  const notificationsEnabledRef = useRef(true);
+  useEffect(() => {
+    notificationsEnabledRef.current =
+      settings.snapshot?.notifications_enabled ?? true;
+  }, [settings.snapshot?.notifications_enabled]);
+
+  // Clear stale live activity whenever the daemon stops or restarts with a new PID.
+  const currentDaemonPid = daemonRunning ? (daemon.snapshot?.pid ?? null) : null;
+  const prevDaemonPidRef = useRef<number | null>(currentDaemonPid);
+  useEffect(() => {
+    if (prevDaemonPidRef.current !== currentDaemonPid) {
+      prevDaemonPidRef.current = currentDaemonPid;
+      setLiveActivity((prev) =>
+        prev && prev.pid === currentDaemonPid && currentDaemonPid !== null
+          ? prev
+          : null,
+      );
+    }
+  }, [currentDaemonPid]);
+
+  // Sync UI state immediately when user clicks dynamic tray actions or receives sync events.
+  useEffect(() => {
+    let active = true;
+    let unlistenState: (() => void) | null = null;
+    let unlistenActivity: (() => void) | null = null;
+    let unlistenFeedback: (() => void) | null = null;
+
+    void daemonService
+      .onStateChanged(() => {
+        if (!active) return;
+        void daemon.refresh();
+        void settings.reload({ preserveConnectionDraft: true });
+      })
+      .then((fn) => {
+        if (active) unlistenState = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    void daemonService
+      .onSyncActivity((activity) => {
+        if (!active) return;
+        setLiveActivity(activity);
+        void daemon.refresh();
+        if (
+          document.visibilityState === "visible" &&
+          notificationsEnabledRef.current
+        ) {
+          const summary = describeSyncActivity(activity);
+          if (summary.notifyInApp) {
+            toasts.push(summary.tone, summary.title, summary.detail);
+          }
+        }
+      })
+      .then((fn) => {
+        if (active) unlistenActivity = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    void daemonService
+      .onTrayFeedback((feedback) => {
+        if (!active) return;
+        if (feedback.sharing_shutdown_unconfirmed) {
+          settings.markSharingShutdownUnconfirmed();
+        }
+        toasts.push(feedback.tone, feedback.title, feedback.detail);
+      })
+      .then((fn) => {
+        if (active) unlistenFeedback = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlistenState?.();
+      unlistenActivity?.();
+      unlistenFeedback?.();
+    };
+  }, [
+    daemon.refresh,
+    settings.markSharingShutdownUnconfirmed,
+    settings.reload,
+    toasts.push,
+  ]);
+
+  const latestActivity = useMemo(() => {
+    if (!daemonRunning || currentDaemonPid === null) return null;
+    const polled = daemon.snapshot?.activities;
+    const fromSnapshot =
+      polled && polled.length > 0 ? polled[polled.length - 1] : null;
+    const matchedLive =
+      liveActivity &&
+      (liveActivity.pid === undefined || liveActivity.pid === currentDaemonPid)
+        ? liveActivity
+        : null;
+    if (!fromSnapshot) return matchedLive;
+    if (!matchedLive) return fromSnapshot;
+    return matchedLive.seq > fromSnapshot.seq ? matchedLive : fromSnapshot;
+  }, [currentDaemonPid, daemon.snapshot?.activities, daemonRunning, liveActivity]);
 
   useEffect(() => {
     if (account.notice) {
@@ -274,6 +368,8 @@ export function App() {
             onRestartDaemon={() => void daemon.restart()}
             onSwitchMode={handleSwitchMode}
             onQuickToggleSharing={handleQuickToggleSharing}
+            latestActivity={latestActivity}
+            onOpenFilesFolder={() => void settings.openFilesFolder()}
             onScan={() => void discovery.scan(5)}
             onNavigate={setActiveTab}
           />
@@ -318,8 +414,10 @@ export function App() {
           <SettingsPage
             snapshot={settings.snapshot}
             draft={settings.draft}
+            sessionSaved={sessionSaved}
             loading={settings.loading}
             saving={settings.saving}
+            pickingFolder={settings.pickingFolder}
             togglingAutostart={settings.togglingAutostart}
             error={settings.error}
             knownDevices={knownDevices}
@@ -330,11 +428,19 @@ export function App() {
             onUpdateDraft={settings.updateDraft}
             onResetDraft={settings.resetDraft}
             onSave={settings.save}
+            onApplySharingPatch={(patch) =>
+              void settings.applySharingPatch(patch, sessionSaved)
+            }
+            onNotify={toasts.push}
             onToggleAutostart={(enabled) => void settings.toggleAutostart(enabled)}
             onToggleMinimizeToTray={(enabled) =>
               void settings.toggleMinimizeToTray(enabled)
             }
-            onPickFilesFolder={() => void settings.pickFilesFolder()}
+            onToggleNotifications={(enabled) =>
+              void settings.toggleNotifications(enabled)
+            }
+            onOpenFilesFolder={() => void settings.openFilesFolder()}
+            onPickFilesFolder={() => void settings.pickFilesFolder(sessionSaved)}
           />
         )}
 
@@ -348,14 +454,6 @@ export function App() {
           />
         )}
       </AppShell>
-
-      <SharingConsentModal
-        open={pendingQuickConsent !== null}
-        config={pendingQuickConsent?.config ?? settings.draft}
-        busy={settings.saving}
-        onCancel={() => setPendingQuickConsent(null)}
-        onConfirmAuthorize={() => void handleConfirmQuickConsent()}
-      />
 
       <ToastStack items={toasts.items} onDismiss={toasts.dismiss} />
     </>

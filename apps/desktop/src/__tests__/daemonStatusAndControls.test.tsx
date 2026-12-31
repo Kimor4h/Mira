@@ -8,6 +8,8 @@ import type {
   ConfigDto,
   DaemonSnapshot,
   SettingsSnapshotDto,
+  SyncActivityEventDto,
+  TrayFeedbackDto,
 } from "@/types/mira";
 
 const mockDaemonService = vi.hoisted(() => ({
@@ -15,6 +17,11 @@ const mockDaemonService = vi.hoisted(() => ({
   start: vi.fn<() => Promise<DaemonSnapshot>>(),
   stop: vi.fn<() => Promise<DaemonSnapshot>>(),
   restart: vi.fn<() => Promise<DaemonSnapshot>>(),
+  onStateChanged: vi.fn<(handler: () => void) => Promise<() => void>>(),
+  onSyncActivity:
+    vi.fn<(handler: (event: SyncActivityEventDto) => void) => Promise<() => void>>(),
+  onTrayFeedback:
+    vi.fn<(handler: (event: TrayFeedbackDto) => void) => Promise<() => void>>(),
 }));
 
 const mockConfigService = vi.hoisted(() => ({
@@ -22,6 +29,8 @@ const mockConfigService = vi.hoisted(() => ({
   save: vi.fn(),
   setAutostart: vi.fn(),
   setMinimizeToTray: vi.fn(),
+  setNotificationsEnabled: vi.fn(),
+  openFilesFolder: vi.fn(),
   pickDirectory: vi.fn(),
 }));
 
@@ -96,6 +105,7 @@ function makeDaemon(overrides: Partial<DaemonSnapshot> = {}): DaemonSnapshot {
     files: false,
     daemon_exe_found: true,
     configured_name: null,
+    activities: [],
     ...overrides,
   };
 }
@@ -113,6 +123,7 @@ function makeSettings(
     daemon_running: false,
     daemon_state: "stopped",
     minimize_to_tray: false,
+    notifications_enabled: true,
     tray_available: true,
     ...overrides,
   };
@@ -150,6 +161,9 @@ describe("daemon status recovery and stop controls", () => {
       valid_until_unix: 1_900_000_000,
     });
     mockAccountService.onLoginProgress.mockResolvedValue(() => {});
+    mockDaemonService.onStateChanged.mockResolvedValue(() => {});
+    mockDaemonService.onSyncActivity.mockResolvedValue(() => {});
+    mockDaemonService.onTrayFeedback.mockResolvedValue(() => {});
   });
 
   afterEach(() => {
@@ -904,21 +918,152 @@ describe("daemon status recovery and stop controls", () => {
     );
   });
 
-  it("requires explicit confirmation before authorizing configured sharing", async () => {
+  it("authorizes and enables sharing directly on click without a confirmation modal", async () => {
     await renderSharing(makeDaemon({ sharing_pending: true }), false);
     fireEvent.click(screen.getByRole("button", { name: /图片同步/ }));
     await flushMicrotasks();
-    expect(screen.getByRole("dialog").textContent).toContain("单张 PNG 图片");
-    expect(mockConfigService.save).not.toHaveBeenCalled();
-    const confirm = screen.getByRole("button", { name: /长按确认并授权共享/ });
-    fireEvent.keyDown(confirm, { key: "Enter" });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
-    });
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(mockConfigService.save).toHaveBeenCalledExactlyOnceWith({
       config: sharingConfig,
       expected_revision: "rev-1",
       mode: "explicit_consent",
+      restart_daemon: true,
+    });
+  });
+
+  it("applies clipboard and sub-feature switches immediately in SettingsPage without clicking save", async () => {
+    mockConfigService.load.mockResolvedValue(
+      makeSettings({
+        config: BASE_CONFIG,
+        config_revision: "rev-settings",
+        sharing_authorized: false,
+        daemon_running: true,
+        daemon_state: "running",
+      }),
+    );
+    mockDaemonService.status.mockResolvedValue(makeDaemon({ pid: 42 }));
+    mockConfigService.save
+      .mockResolvedValueOnce({
+        settings: makeSettings({
+          config: { ...BASE_CONFIG, clipboard: true, long_text: true },
+          config_revision: "rev-settings-2",
+          sharing_authorized: true,
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+        daemon_restarted: true,
+        sharing_shutdown_unconfirmed: false,
+        warning: null,
+      })
+      .mockResolvedValueOnce({
+        settings: makeSettings({
+          config: { ...BASE_CONFIG, clipboard: true, long_text: false },
+          config_revision: "rev-settings-3",
+          sharing_authorized: true,
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+        daemon_restarted: true,
+        sharing_shutdown_unconfirmed: false,
+        warning: null,
+      });
+
+    render(<App />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole("button", { name: /更多设置/ }));
+    await flushMicrotasks();
+
+    // Turning on long_text directly enables clipboard + long_text immediately with no save bar or dialog.
+    fireEvent.click(
+      screen.getByRole("switch", { name: "启用实验性长文本同步" }),
+    );
+    await flushMicrotasks();
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+    expect(mockConfigService.save).toHaveBeenNthCalledWith(1, {
+      config: { ...BASE_CONFIG, clipboard: true, long_text: true },
+      expected_revision: "rev-settings",
+      mode: "explicit_consent",
+      restart_daemon: true,
+    });
+
+    // Turning off long_text narrows authorized scope immediately via shrink_consent.
+    fireEvent.click(
+      screen.getByRole("switch", { name: "启用实验性长文本同步" }),
+    );
+    await flushMicrotasks();
+
+    expect(mockConfigService.save).toHaveBeenNthCalledWith(2, {
+      config: { ...BASE_CONFIG, clipboard: true, long_text: false },
+      expected_revision: "rev-settings-2",
+      mode: "shrink_consent",
+      restart_daemon: true,
+    });
+  });
+
+  it("applies picked files folder and folder clear immediately in SettingsPage", async () => {
+    mockConfigService.load.mockResolvedValue(
+      makeSettings({
+        config: BASE_CONFIG,
+        config_revision: "rev-files-1",
+        sharing_authorized: false,
+        daemon_running: true,
+        daemon_state: "running",
+      }),
+    );
+    mockDaemonService.status.mockResolvedValue(makeDaemon({ pid: 42 }));
+    mockConfigService.pickDirectory.mockResolvedValue("D:\\MiraShare");
+    mockConfigService.save
+      .mockResolvedValueOnce({
+        settings: makeSettings({
+          config: { ...BASE_CONFIG, clipboard: true, files: "D:\\MiraShare" },
+          config_revision: "rev-files-2",
+          sharing_authorized: true,
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+        daemon_restarted: true,
+        sharing_shutdown_unconfirmed: false,
+        warning: null,
+      })
+      .mockResolvedValueOnce({
+        settings: makeSettings({
+          config: { ...BASE_CONFIG, clipboard: true, files: null },
+          config_revision: "rev-files-3",
+          sharing_authorized: true,
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+        daemon_restarted: true,
+        sharing_shutdown_unconfirmed: false,
+        warning: null,
+      });
+
+    render(<App />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole("button", { name: /更多设置/ }));
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole("button", { name: "选目录" }));
+    await flushMicrotasks();
+
+    expect(mockConfigService.save).toHaveBeenNthCalledWith(1, {
+      config: { ...BASE_CONFIG, clipboard: true, files: "D:\\MiraShare" },
+      expected_revision: "rev-files-1",
+      mode: "explicit_consent",
+      restart_daemon: true,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭文件共享" }));
+    await flushMicrotasks();
+
+    expect(mockConfigService.save).toHaveBeenNthCalledWith(2, {
+      config: { ...BASE_CONFIG, clipboard: true, files: null },
+      expected_revision: "rev-files-2",
+      mode: "shrink_consent",
       restart_daemon: true,
     });
   });
@@ -1034,5 +1179,317 @@ describe("daemon status recovery and stop controls", () => {
     expect(screen.getByText("后台状态未知")).toBeTruthy();
     expect(screen.queryByText("在线")).toBeNull();
     expect(screen.queryByText("Redmi K40 Gaming")).toBeNull();
+  });
+
+  it("displays real-time sync activity strip and opens files folder on file_received", async () => {
+    mockConfigService.load.mockResolvedValue(
+      makeSettings({
+        config: { ...BASE_CONFIG, clipboard: true, files: "D:\\MiraShare" },
+        sharing_authorized: true,
+        daemon_running: true,
+        daemon_state: "running",
+      }),
+    );
+    mockDaemonService.status.mockResolvedValue(
+      makeDaemon({
+        pid: 42,
+        clipboard: true,
+        files: true,
+        activities: [
+          {
+            seq: 1,
+            kind: "file_received",
+            bytes: 2 * 1024 * 1024,
+            unix_secs: 1_700_000_000,
+          },
+        ],
+      }),
+    );
+    mockConfigService.openFilesFolder.mockResolvedValue(undefined);
+
+    render(<App />);
+    await flushMicrotasks();
+
+    expect(screen.getByText("已收到共享文件")).toBeTruthy();
+    expect(screen.getByText(/2\.0 MiB/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "打开目录" }));
+    await flushMicrotasks();
+    expect(mockConfigService.openFilesFolder).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears stale liveActivity when daemon restarts with a new PID", async () => {
+    let onSyncActivityHandler: ((event: SyncActivityEventDto) => void) | null =
+      null;
+    mockDaemonService.onSyncActivity.mockImplementation(async (handler) => {
+      onSyncActivityHandler = handler;
+      return () => {};
+    });
+
+    mockConfigService.load.mockResolvedValue(
+      makeSettings({
+        config: { ...BASE_CONFIG, clipboard: true, images: true },
+        sharing_authorized: true,
+        daemon_running: true,
+        daemon_state: "running",
+      }),
+    );
+    mockDaemonService.status
+      .mockResolvedValueOnce(makeDaemon({ pid: 42, clipboard: true, images: true }))
+      .mockResolvedValueOnce(makeDaemon({ pid: 42, clipboard: true, images: true }))
+      .mockResolvedValue(
+        makeDaemon({
+          pid: 99,
+          clipboard: true,
+          images: true,
+          activities: [
+            {
+              seq: 1,
+              kind: "text_received",
+              bytes: 128,
+              unix_secs: 1_700_000_050,
+            },
+          ],
+        }),
+      );
+    mockDaemonService.restart.mockResolvedValue(
+      makeDaemon({ pid: 99, clipboard: true, images: true, activities: [] }),
+    );
+
+    render(<App />);
+    await flushMicrotasks();
+
+    // Old PID 42 receives seq=9 image activity.
+    act(() => {
+      onSyncActivityHandler?.({
+        pid: 42,
+        seq: 9,
+        kind: "image_received",
+        bytes: 4096,
+        unix_secs: 1_700_000_010,
+      });
+    });
+    await flushMicrotasks();
+    expect(screen.getByText(/· PNG 图片已写入剪贴板（4\.0 KiB）/)).toBeTruthy();
+
+    // Restart daemon -> new PID 99 with empty activities clears old PID 42's liveActivity strip.
+    fireEvent.click(screen.getByRole("button", { name: "重启后台" }));
+    await flushMicrotasks();
+    expect(screen.queryByText(/· PNG 图片已写入剪贴板（4\.0 KiB）/)).toBeNull();
+
+    // Next poll brings new PID 99's seq=1 activity; old seq=9 must never override it.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    await flushMicrotasks();
+    expect(screen.getByText("已收到剪贴板文本")).toBeTruthy();
+    expect(screen.getByText(/· 跨设备文本已写入剪贴板（128 B）/)).toBeTruthy();
+  });
+
+  it("blocks instant sharing enable when target device draft is unsaved and preserves draft on tray state reload", async () => {
+    let onStateChangedHandler: (() => void) | null = null;
+    mockDaemonService.onStateChanged.mockImplementation(async (handler) => {
+      onStateChangedHandler = handler;
+      return () => {};
+    });
+
+    mockConfigService.load
+      .mockResolvedValueOnce(
+        makeSettings({
+          config: BASE_CONFIG,
+          config_revision: "rev-1",
+          sharing_authorized: false,
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+      )
+      .mockResolvedValue(
+        makeSettings({
+          config: BASE_CONFIG,
+          config_revision: "rev-2",
+          notifications_enabled: false,
+          sharing_authorized: false,
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+      );
+    mockDaemonService.status.mockResolvedValue(makeDaemon({ pid: 42 }));
+
+    render(<App />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole("button", { name: /更多设置/ }));
+    await flushMicrotasks();
+
+    // Switch to named device mode and type a target device without saving yet.
+    fireEvent.click(screen.getByRole("radio", { name: "指定设备" }));
+    const input = screen.getByPlaceholderText(
+      /设备广播全名/,
+    ) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "My Phone Only" } });
+
+    // Background tray state change triggers reload -> must preserve unsaved target name draft!
+    act(() => {
+      onStateChangedHandler?.();
+    });
+    await flushMicrotasks();
+    expect(
+      (screen.getByPlaceholderText(/设备广播全名/) as HTMLInputElement).value,
+    ).toBe("My Phone Only");
+
+    // Attempting to enable clipboard while target name is unsaved must be blocked with a notice.
+    fireEvent.click(
+      screen.getByRole("switch", { name: "启用短文本剪贴板双向同步" }),
+    );
+    await flushMicrotasks();
+    expect(mockConfigService.save).not.toHaveBeenCalled();
+    expect(screen.getByText("请先保存目标设备变更")).toBeTruthy();
+  });
+
+  it("uses latest config revision after async pickDirectory and prevents re-entrant folder clicks", async () => {
+    let onStateChangedHandler: (() => void) | null = null;
+    mockDaemonService.onStateChanged.mockImplementation(async (handler) => {
+      onStateChangedHandler = handler;
+      return () => {};
+    });
+
+    let resolveDir!: (value: string | null) => void;
+    mockConfigService.pickDirectory.mockImplementation(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveDir = resolve;
+        }),
+    );
+    mockConfigService.load
+      .mockResolvedValueOnce(
+        makeSettings({
+          config: BASE_CONFIG,
+          config_revision: "rev-old",
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+      )
+      .mockResolvedValue(
+        makeSettings({
+          config: BASE_CONFIG,
+          config_revision: "rev-fresh",
+          daemon_running: true,
+          daemon_state: "running",
+        }),
+      );
+    mockConfigService.save.mockResolvedValue({
+      settings: makeSettings({
+        config: { ...BASE_CONFIG, clipboard: true, files: "D:\\FreshShare" },
+        config_revision: "rev-after",
+        sharing_authorized: true,
+        daemon_running: true,
+        daemon_state: "running",
+      }),
+      daemon_restarted: true,
+      sharing_shutdown_unconfirmed: false,
+      warning: null,
+    });
+    mockDaemonService.status.mockResolvedValue(makeDaemon({ pid: 42 }));
+
+    render(<App />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole("button", { name: /更多设置/ }));
+    await flushMicrotasks();
+
+    // Open folder picker; button disables to prevent re-entrant clicks.
+    const pickBtn = screen.getByRole("button", {
+      name: "选目录",
+    }) as HTMLButtonElement;
+    fireEvent.click(pickBtn);
+    await flushMicrotasks();
+    expect(mockConfigService.pickDirectory).toHaveBeenCalledTimes(1);
+    expect(
+      (screen.getByRole("button", { name: "选择中" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // While picker is open, config reloads to rev-fresh.
+    act(() => {
+      onStateChangedHandler?.();
+    });
+    await flushMicrotasks();
+
+    // Resolve picker -> must submit rev-fresh instead of stale rev-old.
+    await act(async () => {
+      resolveDir("D:\\FreshShare");
+    });
+    await flushMicrotasks();
+
+    expect(mockConfigService.save).toHaveBeenCalledExactlyOnceWith({
+      config: { ...BASE_CONFIG, clipboard: true, files: "D:\\FreshShare" },
+      expected_revision: "rev-fresh",
+      mode: "explicit_consent",
+      restart_daemon: true,
+    });
+  });
+
+  it("shows friendly login prompt when unauthenticated user clicks Save in SettingsPage for pending sharing", async () => {
+    mockAccountService.overview.mockResolvedValue({
+      session_saved: false,
+      account_checked: false,
+      device_ready: false,
+      enrolled_now: false,
+      valid_until_unix: null,
+    });
+    mockConfigService.load.mockResolvedValue(
+      makeSettings({
+        config: { ...BASE_CONFIG, clipboard: true },
+        config_revision: "rev-pending",
+        sharing_authorized: false,
+      }),
+    );
+    mockDaemonService.status.mockResolvedValue(
+      makeDaemon({ pid: null, state: "stopped", connected_devices: 0, devices: [] }),
+    );
+
+    render(<App />);
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole("button", { name: /更多设置/ }));
+    await flushMicrotasks();
+
+    fireEvent.click(screen.getByRole("button", { name: "立即启用" }));
+    await flushMicrotasks();
+
+    expect(mockConfigService.save).not.toHaveBeenCalled();
+    expect(screen.getByText("请先登录小米账号")).toBeTruthy();
+  });
+
+  it("surfaces tray shutdown-unconfirmed feedback to HomePanel banner and toast", async () => {
+    let onTrayFeedbackHandler: ((event: TrayFeedbackDto) => void) | null = null;
+    mockDaemonService.onTrayFeedback.mockImplementation(async (handler) => {
+      onTrayFeedbackHandler = handler;
+      return () => {};
+    });
+    mockConfigService.load.mockResolvedValue(
+      makeSettings({ daemon_running: true, daemon_state: "running" }),
+    );
+    mockDaemonService.status.mockResolvedValue(makeDaemon({ pid: 42 }));
+
+    render(<App />);
+    await flushMicrotasks();
+
+    act(() => {
+      onTrayFeedbackHandler?.({
+        tone: "error",
+        title: "共享关闭尚未确认",
+        detail: "无法确认旧后台已停止共享",
+        sharing_shutdown_unconfirmed: true,
+      });
+    });
+    await flushMicrotasks();
+
+    expect(screen.getByText("共享关闭尚未确认")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "无法确认旧后台已停止共享，请手动停止后台或排查控制通道。",
+      ),
+    ).toBeTruthy();
   });
 });
