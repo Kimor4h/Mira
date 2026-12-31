@@ -96,6 +96,8 @@ pub async fn cert_enroll(app: AppHandle) -> CommandResult<AccountOverviewDto> {
                 "扫码登录正在取消并释放网络请求，请稍后再试",
             ));
         }
+        let state = app.state::<AppState>();
+        let _lifecycle = state.lock_lifecycle();
         let _guard = service::guard().map_err(CommandError::from)?;
         let status = cert::certificates(Action::Enroll).map_err(CommandError::from)?;
         Ok(AccountOverviewDto::from(status))
@@ -105,14 +107,18 @@ pub async fn cert_enroll(app: AppHandle) -> CommandResult<AccountOverviewDto> {
 }
 
 #[tauri::command]
-pub fn qr_login_start(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    auto_start_daemon: Option<bool>,
-) -> CommandResult<u64> {
-    let lease = state
-        .begin_login(service::guard)
-        .map_err(CommandError::from)?;
+pub async fn qr_login_start(app: AppHandle, auto_start_daemon: Option<bool>) -> CommandResult<u64> {
+    let state = app.state::<AppState>();
+    let request = state.reserve_login_request();
+    let stop_gen = state.stop_generation();
+    let handle = app.clone();
+    let lease = tauri::async_runtime::spawn_blocking(move || {
+        handle
+            .state::<AppState>()
+            .begin_login(request, service::guard)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "扫码登录任务中断"))??;
     let attempt_id = lease.attempt_id;
     let cancel = lease.cancel;
     let auto_start = auto_start_daemon.unwrap_or(true);
@@ -127,7 +133,7 @@ pub fn qr_login_start(
                 app: worker_app.clone(),
                 attempt_id,
             };
-            run_login_flow(&worker_app, attempt_id, &cancel, auto_start);
+            run_login_flow(&worker_app, attempt_id, &cancel, auto_start, stop_gen);
         })
     {
         state.finish_login(attempt_id);
@@ -140,7 +146,13 @@ pub fn qr_login_start(
     Ok(attempt_id)
 }
 
-fn run_login_flow(app: &AppHandle, attempt_id: u64, cancel: &AtomicBool, auto_start: bool) {
+fn run_login_flow(
+    app: &AppHandle,
+    attempt_id: u64,
+    cancel: &AtomicBool,
+    auto_start: bool,
+    stop_gen: u64,
+) {
     let login_result = account::login_cancelable(None, cancel, |url, lifetime| {
         let qr = build_qr_matrix(url, lifetime)?;
         emit_if_current(app, attempt_id, LoginProgressEvent::QrReady { qr });
@@ -191,16 +203,20 @@ fn run_login_flow(app: &AppHandle, attempt_id: u64, cancel: &AtomicBool, auto_st
         return;
     }
 
-    // Release the shared login guard before spawning the background daemon.
-    let still_current = app
-        .try_state::<AppState>()
-        .is_some_and(|state| state.release_login_guard_for_daemon(attempt_id));
-    if !still_current || cancel.load(Ordering::Relaxed) {
-        return;
-    }
-
     emit_if_current(app, attempt_id, LoginProgressEvent::StartingDaemon);
-    match daemon_exe::resolve().and_then(|exe| control::start_with(&exe)) {
+    let state = app.state::<AppState>();
+    let start = || -> io::Result<()> {
+        let _read = control::ConfigReadLock::acquire(&control::config_path()?)?;
+        let _lifecycle = state.lock_lifecycle();
+        if cancel.load(Ordering::Relaxed)
+            || state.stop_generation() != stop_gen
+            || !state.release_login_guard_for_daemon(attempt_id)
+        {
+            return Err(io::Error::other("已取消自动连接"));
+        }
+        control::start_with(&daemon_exe::resolve()?).map(|_| ())
+    };
+    match start() {
         Ok(_) => {
             tray::refresh_now(app);
             emit_if_current(
@@ -233,6 +249,7 @@ pub fn qr_login_cancel(state: State<'_, AppState>) -> CommandResult<bool> {
 
 #[tauri::command]
 pub async fn account_logout(app: AppHandle) -> CommandResult<()> {
+    app.state::<AppState>().record_manual_stop();
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         if !handle
@@ -244,6 +261,8 @@ pub async fn account_logout(app: AppHandle) -> CommandResult<()> {
                 "扫码登录正在取消并释放网络请求，请稍后再试",
             ));
         }
+        let state = handle.state::<AppState>();
+        let _lifecycle = state.lock_lifecycle();
         let _ = control::stop();
         let _guard = service::guard().map_err(CommandError::from)?;
         account::logout().map_err(CommandError::from)?;

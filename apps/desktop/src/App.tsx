@@ -8,7 +8,7 @@ import { useQrLogin } from "@/hooks/useQrLogin";
 import { useSettings } from "@/hooks/useSettings";
 import { useTheme } from "@/hooks/useTheme";
 import { useToasts } from "@/hooks/useToasts";
-import { isDaemonStateUnknown } from "@/lib/daemonState";
+import { hasStaleActiveSharing } from "@/lib/daemonState";
 import { AccountPage } from "@/pages/AccountPage";
 import { DevicesPage } from "@/pages/DevicesPage";
 import { DoctorPage } from "@/pages/DoctorPage";
@@ -17,7 +17,6 @@ import { SettingsPage } from "@/pages/SettingsPage";
 import { daemonService } from "@/services/daemon";
 import {
   describeSyncActivity,
-  type ConfigDto,
   type NavTab,
   type SyncActivityEventDto,
 } from "@/types/mira";
@@ -57,12 +56,10 @@ export function App() {
     }
   }, [reducedMotion]);
 
-  const handleStateChanged = useCallback(() => {
-    void daemon.refresh();
-  }, [daemon.refresh]);
-
   const settings = useSettings({
-    onApplied: handleStateChanged,
+    daemon: daemon.snapshot,
+    ipcUnknown: daemon.ipcUnknown,
+    onApplied: daemon.refreshAfterConfig,
     onNotify: toasts.push,
   });
 
@@ -74,19 +71,30 @@ export function App() {
   const account = useQrLogin({ onAccountChanged: handleAccountChanged });
   const sessionSaved = Boolean(account.overview?.session_saved);
   const deviceReady = Boolean(account.overview?.device_ready);
-  const daemonUnknown = isDaemonStateUnknown(
-    daemon.snapshot,
-    daemon.ipcUnknown,
-    settings.snapshot?.daemon_state,
-  );
+  const { daemonUnknown } = settings;
   const daemonRunning = Boolean(daemon.snapshot?.pid) && !daemonUnknown;
+  const [stickyStaleSharing, setStickyStaleSharing] = useState<typeof daemon.snapshot>(null);
+  const waitingForConfig = daemon.awaitingConfigStatus;
+  const staleFlags = Boolean(
+    !waitingForConfig && settings.snapshot && hasStaleActiveSharing(daemon.snapshot, settings.snapshot.config),
+  );
+  // A config reload alone cannot confirm that the old process stopped sharing.
+  const staleSharingActive = staleFlags || Boolean(
+    stickyStaleSharing && (daemonUnknown || waitingForConfig || stickyStaleSharing === daemon.snapshot),
+  );
+
+  useEffect(() => {
+    if (waitingForConfig || daemonUnknown || !daemon.snapshot || !settings.snapshot) return;
+    const live = daemon.snapshot;
+    setStickyStaleSharing((previous) => staleFlags || previous === live ? live : null);
+  }, [waitingForConfig, daemon.snapshot, daemonUnknown, settings.snapshot, staleFlags]);
 
   // When live daemon IPC recovers, clear stale `unknown` status and resolved shutdown warnings.
   useEffect(() => {
-    if (daemon.snapshot && !daemon.ipcUnknown) {
+    if (!waitingForConfig && daemon.snapshot && !daemon.ipcUnknown) {
       settings.syncDaemonStatus(daemon.snapshot);
     }
-  }, [daemon.ipcUnknown, daemon.snapshot, settings.syncDaemonStatus]);
+  }, [waitingForConfig, daemon.ipcUnknown, daemon.snapshot, settings.syncDaemonStatus]);
 
   useEffect(() => {
     return () => {
@@ -177,54 +185,9 @@ export function App() {
     [knownDevices, settings],
   );
 
-  const handleQuickToggleSharing = useCallback(
-    (kind: SharingToggle, enabled: boolean) => {
-      if (settings.loading || !settings.snapshot) return;
-
-      const current = settings.snapshot.config;
-      const expectedRevision = settings.snapshot.config_revision;
-      const authorized = settings.snapshot.sharing_authorized;
-      if (!enabled) {
-        if (kind === "clipboard") {
-          const next: ConfigDto = {
-            ...current,
-            clipboard: false,
-            long_text: false,
-            images: false,
-            files: null,
-          };
-          // Disabling clipboard saves directly (Rust enforces revision & stops old daemon first).
-          void settings.saveConfig(next, "save_only", true, expectedRevision);
-          return;
-        }
-
-        const next: ConfigDto = { ...current, [kind]: false };
-        // If live daemon still has stale sharing while disk config already has it off (or scope
-        // is not currently authorized), stop/restart via save_only instead of shrink_consent.
-        const mode =
-          current.clipboard && current[kind] && authorized
-            ? "shrink_consent"
-            : "save_only";
-        void settings.saveConfig(next, mode, true, expectedRevision);
-        return;
-      }
-
-      const next: ConfigDto = { ...current, clipboard: true, [kind]: true };
-
-      if (!sessionSaved) {
-        toasts.push(
-          "info",
-          "请先登录小米账号",
-          "完成扫码登录后即可开启剪贴板同步。",
-        );
-        return;
-      }
-
-      // Directly save and authorize sharing on click without a secondary confirmation modal.
-      void settings.saveConfig(next, "explicit_consent", true, expectedRevision);
-    },
-    [sessionSaved, settings, toasts],
-  );
+  const handleQuickToggleSharing = (kind: SharingToggle, enabled: boolean) => {
+    void settings.applySharingPatch({ [kind]: enabled }, sessionSaved);
+  };
 
   const notificationsEnabledRef = useRef(true);
   useEffect(() => {
@@ -254,10 +217,11 @@ export function App() {
     let unlistenFeedback: (() => void) | null = null;
 
     void daemonService
-      .onStateChanged(() => {
+      .onStateChanged(async () => {
         if (!active) return;
-        void daemon.refresh();
-        void settings.reload({ preserveConnectionDraft: true });
+        daemon.beginConfigSync();
+        const next = await settings.reload({ preserveConnectionDraft: true });
+        if (active && next !== null) daemon.refreshAfterConfig();
       })
       .then((fn) => {
         if (active) unlistenState = fn;
@@ -290,6 +254,7 @@ export function App() {
       .onTrayFeedback((feedback) => {
         if (!active) return;
         if (feedback.sharing_shutdown_unconfirmed) {
+          daemon.beginConfigSync();
           settings.markSharingShutdownUnconfirmed();
         }
         toasts.push(feedback.tone, feedback.title, feedback.detail);
@@ -307,7 +272,9 @@ export function App() {
       unlistenFeedback?.();
     };
   }, [
+    daemon.beginConfigSync,
     daemon.refresh,
+    daemon.refreshAfterConfig,
     settings.markSharingShutdownUnconfirmed,
     settings.reload,
     toasts.push,
@@ -355,6 +322,10 @@ export function App() {
             daemonUnknown={daemonUnknown}
             daemonBusy={daemon.busyAction}
             sessionSaved={sessionSaved}
+            accountLoading={account.loading}
+            staleSharingActive={staleSharingActive}
+            awaitingConfigStatus={daemon.awaitingConfigStatus}
+            invalidTarget={settings.invalidTarget}
             deviceReady={deviceReady}
             config={settings.snapshot?.config ?? settings.draft}
             settingsLoading={settings.loading || settings.snapshot === null}
@@ -364,7 +335,8 @@ export function App() {
             scanning={discovery.scanning}
             animateDockPop={animateDockPop}
             newlyConnectedKeys={newlyConnectedKeys}
-            onToggleDaemon={(start) => void (start ? daemon.start() : daemon.stop())}
+            onStartDaemon={daemon.start}
+            onStopDaemon={daemon.stop}
             onRestartDaemon={() => void daemon.restart()}
             onSwitchMode={handleSwitchMode}
             onQuickToggleSharing={handleQuickToggleSharing}
@@ -396,10 +368,14 @@ export function App() {
             autoStartDaemon={account.autoStartDaemon}
             activeLoginAutoStart={account.activeLoginAutoStart}
             onAutoStartDaemonChange={account.setAutoStartDaemon}
+            starting={account.starting}
             loginEvent={account.loginEvent}
             remainingSecs={account.remainingSecs}
             isLoginInProgress={account.isLoginInProgress}
             daemonRunning={daemonRunning}
+            daemonUnknown={daemonUnknown || daemon.loading}
+            daemonBusy={daemon.busyAction}
+            onStopDaemon={daemon.stop}
             error={account.error}
             notice={account.notice}
             onStartLogin={(autoStart) => void account.startLogin(autoStart)}
@@ -414,6 +390,12 @@ export function App() {
           <SettingsPage
             snapshot={settings.snapshot}
             draft={settings.draft}
+            daemon={daemon.snapshot}
+            daemonUnknown={daemonUnknown}
+            hasUnsavedTargetChange={settings.hasUnsavedTargetChange}
+            invalidTarget={settings.invalidTarget}
+            staleSharingActive={staleSharingActive}
+            awaitingConfigStatus={daemon.awaitingConfigStatus}
             sessionSaved={sessionSaved}
             loading={settings.loading}
             saving={settings.saving}

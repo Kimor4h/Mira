@@ -10,6 +10,9 @@ const POLL_INTERVAL_MS = 2000;
 export function useDaemonStatus() {
   const [snapshot, setSnapshot] = useState<DaemonSnapshot | null>(null);
   const [ipcUnknown, setIpcUnknown] = useState(false);
+  const [awaitingConfigStatus, setAwaitingConfigStatus] = useState(false);
+  const configEpoch = useRef(0);
+  const configReloadPending = useRef(false);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<DaemonAction | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -54,27 +57,32 @@ export function useDaemonStatus() {
     pollInFlight.current = true;
     const seq = ++pollSeq.current;
     const epoch = actionEpoch.current;
+    const configAtStart = configEpoch.current;
     try {
       const next = await daemonService.status();
       if (
         mounted.current &&
         !actionInFlight.current &&
         epoch === actionEpoch.current &&
+        configAtStart === configEpoch.current &&
         seq === pollSeq.current
       ) {
+        if (!configReloadPending.current) setAwaitingConfigStatus(false);
         setSnapshot(next);
         setIpcUnknown(false);
         if (!silent) setError(null);
       }
-    } catch (err) {
+    } catch {
       if (
         mounted.current &&
         !actionInFlight.current &&
         epoch === actionEpoch.current &&
+        configAtStart === configEpoch.current &&
         seq === pollSeq.current
       ) {
+        // Background probes (including startup events) use the inline IPC warning.
+        // Only explicit start/stop/restart failures should trigger a control toast.
         setIpcUnknown(true);
-        if (!silent) setError(extractErrorMessage(err));
       }
     } finally {
       pollInFlight.current = false;
@@ -120,6 +128,7 @@ export function useDaemonStatus() {
       if (actionInFlight.current) return;
       actionInFlight.current = true;
       const epoch = ++actionEpoch.current;
+      const configAtStart = configEpoch.current;
       deferredPollWhileBusy.current = false;
       setBusyAction(action);
       setError(null);
@@ -133,6 +142,12 @@ export function useDaemonStatus() {
               ? await daemonService.stop()
               : await daemonService.restart();
         if (mounted.current && epoch === actionEpoch.current) {
+          if (
+            (action === "stop" && next.pid === null) ||
+            (!configReloadPending.current && configAtStart === configEpoch.current)
+          ) {
+            setAwaitingConfigStatus(false);
+          }
           setSnapshot(next);
           setIpcUnknown(false);
         }
@@ -160,6 +175,19 @@ export function useDaemonStatus() {
   );
 
   const clearError = useCallback(() => setError(null), []);
+  const beginConfigSync = useCallback(() => {
+    configReloadPending.current = true;
+    configEpoch.current += 1;
+    setAwaitingConfigStatus(true);
+  }, []);
+  // A refresh can be queued behind an older poll or control operation.
+  // Only a successful request begun after the save can verify the new scope.
+  const refreshAfterConfig = useCallback(() => {
+    configReloadPending.current = false;
+    configEpoch.current += 1;
+    setAwaitingConfigStatus(true);
+    void refresh(false);
+  }, [refresh]);
   const publicRefresh = useCallback(() => refresh(false), [refresh]);
   const start = useCallback(() => runAction("start"), [runAction]);
   const stop = useCallback(() => runAction("stop"), [runAction]);
@@ -173,6 +201,9 @@ export function useDaemonStatus() {
     error,
     clearError,
     refresh: publicRefresh,
+    beginConfigSync,
+    refreshAfterConfig,
+    awaitingConfigStatus,
     start,
     stop,
     restart,

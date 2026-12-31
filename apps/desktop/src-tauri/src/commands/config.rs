@@ -11,7 +11,7 @@ use crate::{
 };
 use mira::{
     account::cert,
-    control::{self, Config, ConfigLock, ConfigReadLock, autostart, config_path},
+    control::{self, Config, ConfigLock, ConfigReadLock, Status, autostart, config_path},
 };
 use std::{
     fs, io,
@@ -30,19 +30,22 @@ struct UiPrefs {
 /// Pure dependency boundary so concurrency, IPC failures, missing binaries, and vault rollbacks
 /// are unit-tested deterministically without touching real user credentials or daemons.
 trait ConfigOps {
+    fn app_state(&self) -> &AppState;
     fn config_path(&self) -> io::Result<PathBuf>;
     fn is_authorized(&self, config: &Config) -> io::Result<bool>;
     fn precheck_authorization(&self) -> io::Result<()>;
     fn authorize_sharing(&self, scope: [u8; 32]) -> io::Result<()>;
-    fn probe_daemon(&self) -> DaemonRuntimeState;
+    fn daemon_status(&self) -> Option<Status>;
     fn stop_daemon(&self) -> io::Result<()>;
     fn start_daemon(&self) -> io::Result<()>;
     fn autostart_state(&self) -> (bool, bool);
 }
 
-struct RealConfigOps;
+impl ConfigOps for AppState {
+    fn app_state(&self) -> &AppState {
+        self
+    }
 
-impl ConfigOps for RealConfigOps {
     fn config_path(&self) -> io::Result<PathBuf> {
         config_path()
     }
@@ -59,12 +62,8 @@ impl ConfigOps for RealConfigOps {
         cert::authorize_sharing(scope)
     }
 
-    fn probe_daemon(&self) -> DaemonRuntimeState {
-        match control::status() {
-            Ok(status) if status.pid.is_some() => DaemonRuntimeState::Running,
-            Ok(_) => DaemonRuntimeState::Stopped,
-            Err(_) => DaemonRuntimeState::Unknown,
-        }
+    fn daemon_status(&self) -> Option<Status> {
+        control::status().ok()
     }
 
     fn stop_daemon(&self) -> io::Result<()> {
@@ -121,7 +120,11 @@ fn build_snapshot_unlocked(
         .revision(sharing_authorized)
         .map_err(CommandError::from)?;
     let (autostart_supported, autostart_enabled) = ops.autostart_state();
-    let daemon_state = ops.probe_daemon();
+    let daemon_state = match ops.daemon_status() {
+        Some(status) if status.pid.is_some() => DaemonRuntimeState::Running,
+        Some(_) => DaemonRuntimeState::Stopped,
+        None => DaemonRuntimeState::Unknown,
+    };
     Ok(SettingsSnapshotDto {
         config: ConfigDto::from(&config),
         config_revision,
@@ -143,15 +146,41 @@ fn build_snapshot_with(ops: &dyn ConfigOps, prefs: UiPrefs) -> CommandResult<Set
     build_snapshot_unlocked(ops, &path, prefs)
 }
 
+fn daemon_has_stale_sharing(status: &Status, next: &Config) -> bool {
+    status.pid.is_some()
+        && ((status.clipboard && !next.clipboard)
+            || (status.long_text && !next.long_text)
+            || (status.images && !next.images)
+            || (status.files && next.files.is_none()))
+}
+
+enum ConfigUpdate {
+    Settings(SaveConfigInput),
+    TrayClipboard {
+        target: bool,
+        expected_revision: Option<String>,
+    },
+}
+
+impl From<SaveConfigInput> for ConfigUpdate {
+    fn from(input: SaveConfigInput) -> Self {
+        Self::Settings(input)
+    }
+}
+
 fn save_with_ops(
     ops: &dyn ConfigOps,
-    input: SaveConfigInput,
+    update: impl Into<ConfigUpdate>,
     prefs: UiPrefs,
 ) -> CommandResult<SaveConfigResultDto> {
     let path = ops.config_path().map_err(CommandError::from)?;
     // Serialize the entire read -> validate -> stop -> write -> authorize -> rollback/restart
     // transaction across threads and processes (including CLI `config init/authorize`).
-    let lock = ConfigLock::acquire(&path).map_err(CommandError::from)?;
+    let lock = ConfigLock::acquire(&path)?;
+    let state = ops.app_state();
+    let stop_gen = state.stop_generation();
+    let _lifecycle = state.lock_lifecycle();
+    let can_restart = || state.stop_generation() == stop_gen && !state.is_login_active();
 
     let previous_raw = match fs::read_to_string(&path) {
         Ok(raw) => Some(raw),
@@ -159,24 +188,102 @@ fn save_with_ops(
         Err(error) => return Err(CommandError::from(error)),
     };
     let current = Config::load(&path).map_err(CommandError::from)?;
-    let current_authorized = ops.is_authorized(&current).unwrap_or(false);
+    let update = update.into();
+    let current_authorized_result = ops.is_authorized(&current);
+    // An unreadable grant cannot justify enabling or skipping a requested revocation.
+    let revoke_unknown = matches!(update, ConfigUpdate::TrayClipboard { target: false, .. })
+        && current_authorized_result.is_err()
+        && (current.clipboard || current.long_text || current.images || current.files.is_some());
+    let current_authorized = match &update {
+        ConfigUpdate::TrayClipboard { target: true, .. } => current_authorized_result?,
+        _ => current_authorized_result.unwrap_or(false),
+    };
     let actual_revision = current
         .revision(current_authorized)
         .map_err(CommandError::from)?;
 
-    // Reject stale multi-window, concurrent, or CLI-raced submissions before touching disk or daemon.
-    if input.expected_revision != actual_revision {
+    // Revocation always applies to the latest scope. A grant must match the
+    // config and account authorization the user saw when choosing to enable it.
+    let revision_matches = match &update {
+        ConfigUpdate::Settings(input) => input.expected_revision == actual_revision,
+        ConfigUpdate::TrayClipboard {
+            target: true,
+            expected_revision,
+        } => expected_revision.as_ref() == Some(&actual_revision),
+        ConfigUpdate::TrayClipboard { target: false, .. } => true,
+    };
+    if !revision_matches {
         return Err(CommandError::new(
             "stale_config",
             "配置已在其他窗口或命令行中被修改，请刷新后重新确认",
         ));
     }
 
-    let next = input.config.into_config();
-    next.validate().map_err(CommandError::from)?;
+    // One IPC sample for idempotence, privacy checks and restart policy.
+    let status = ops.daemon_status();
+    let was_running = status.as_ref().is_some_and(|s| s.pid.is_some());
+    let daemon_unknown = status.is_none();
+    let (next, mode, restart_daemon) = match update {
+        ConfigUpdate::Settings(input) => {
+            if input
+                .config
+                .name
+                .as_deref()
+                .is_some_and(|raw| raw.trim().is_empty())
+            {
+                return Err(CommandError::new(
+                    "invalid_input",
+                    "指定设备模式下请输入设备广播全名",
+                ));
+            }
+            (input.config.into_config(), input.mode, input.restart_daemon)
+        }
+        ConfigUpdate::TrayClipboard { target, .. } => {
+            let active = tray::is_clipboard_active(status.as_ref(), &current, current_authorized);
+            if !revoke_unknown && !tray::clipboard_change_needed(target, !daemon_unknown, active)? {
+                return Ok(SaveConfigResultDto {
+                    settings: build_snapshot_unlocked(ops, &path, prefs)?,
+                    daemon_restarted: false,
+                    sharing_shutdown_unconfirmed: false,
+                    warning: None,
+                });
+            }
+            // An inactive saved scope may belong to a previous account.
+            let mut config = current.clone();
+            config.clipboard = target;
+            if !target || !current_authorized {
+                config.long_text = false;
+                config.images = false;
+                config.files = None;
+            }
+            let mode = if target {
+                SaveMode::ExplicitConsent
+            } else {
+                SaveMode::SaveOnly
+            };
+            (config, mode, true)
+        }
+    };
+    next.validate()?;
 
-    match input.mode {
+    let stops_old_sharing = revoke_unknown
+        || reduces_or_disables_sharing(&current, &next)
+        || status
+            .as_ref()
+            .is_some_and(|st| daemon_has_stale_sharing(st, &next))
+        || (daemon_unknown && !next.clipboard);
+    if stops_old_sharing || mode != SaveMode::SaveOnly {
+        state.invalidate_auto_connect();
+    }
+
+    match mode {
         SaveMode::ExplicitConsent => {
+            if daemon_unknown {
+                return Err(CommandError::new(
+                    "ipc_unknown",
+                    "连接状态未知，请恢复控制通道后再开启共享",
+                ));
+            }
             if !next.clipboard {
                 return Err(CommandError::new(
                     "invalid_input",
@@ -203,35 +310,41 @@ fn save_with_ops(
         SaveMode::SaveOnly => {}
     }
 
-    // Whether the old running daemon must be stopped because sharing is disabled, narrowed,
-    // or moved away from its previous device/folder scope.
-    let stops_old_sharing = reduces_or_disables_sharing(&current, &next);
     // True ONLY when genuinely disabling or narrowing sharing to a subset of the old scope
     // (never when expanding `name: Some("PhoneA") -> None` or switching to another device/folder).
     let is_privacy_shrink =
         stops_old_sharing && (!next.clipboard || is_sharing_subset(&next, &current));
-    let daemon_before = ops.probe_daemon();
-    let was_running = daemon_before == DaemonRuntimeState::Running;
-    let daemon_unknown = daemon_before == DaemonRuntimeState::Unknown;
-
+    // Publish a failed shrink before unlocking, so queued launches cannot
+    // reconnect using the old grant even when the disk write itself failed.
+    let save_next = || {
+        lock.save(&next).inspect_err(|_| {
+            if is_privacy_shrink {
+                state.record_manual_stop();
+            }
+        })
+    };
     let mut daemon_restarted = false;
     let mut sharing_shutdown_unconfirmed = false;
     let mut warning = None;
 
-    match input.mode {
+    match mode {
         SaveMode::ExplicitConsent | SaveMode::ShrinkConsent => {
             // Stop the daemon before mutating config and writing account consent.
             if was_running || daemon_unknown {
                 ops.stop_daemon().map_err(|error| {
+                    if is_privacy_shrink {
+                        // The daemon may have stopped before the IPC reply was lost.
+                        state.record_manual_stop();
+                    }
                     CommandError::new(
                         "daemon_stop_failed",
-                        format!("未能停止后台服务，未修改配置与授权：{error}"),
+                        format!("未能确认后台停止，未修改配置与授权：{error}"),
                     )
                 })?;
             }
 
-            if let Err(error) = lock.save(&next) {
-                if was_running && !is_privacy_shrink {
+            if let Err(error) = save_next() {
+                if was_running && !is_privacy_shrink && can_restart() {
                     let _ = ops.start_daemon();
                 }
                 return Err(CommandError::from(error));
@@ -240,6 +353,7 @@ fn save_with_ops(
             let scope = next.scope().map_err(CommandError::from)?;
             if let Err(error) = ops.authorize_sharing(scope) {
                 if is_privacy_shrink {
+                    state.record_manual_stop();
                     // Honor the user's privacy intent: never restore the broader sharing config
                     // or restart the daemon with the old broader permissions.
                     return Err(CommandError::new(
@@ -250,7 +364,7 @@ fn save_with_ops(
                 // Rollback happens while still holding `ConfigLock`, so it cannot clobber any
                 // concurrent writer.
                 let restored_file = lock.restore_raw(previous_raw.as_deref()).is_ok();
-                let restored_daemon = if was_running && restored_file {
+                let restored_daemon = if was_running && restored_file && can_restart() {
                     ops.start_daemon().is_ok()
                 } else {
                     !was_running
@@ -268,7 +382,7 @@ fn save_with_ops(
 
             // Only restart a daemon that was already running; never unexpectedly start a
             // stopped daemon while saving or shrinking sharing settings.
-            if was_running && input.restart_daemon {
+            if was_running && restart_daemon && can_restart() {
                 match ops.start_daemon() {
                     Ok(()) => daemon_restarted = true,
                     Err(error) => {
@@ -280,7 +394,7 @@ fn save_with_ops(
             }
         }
         SaveMode::SaveOnly => {
-            lock.save(&next).map_err(CommandError::from)?;
+            save_next()?;
 
             if stops_old_sharing {
                 // Privacy first: when disabling or narrowing sharing, ALWAYS attempt to stop the
@@ -288,7 +402,7 @@ fn save_with_ops(
                 if was_running || daemon_unknown {
                     match ops.stop_daemon() {
                         Ok(()) => {
-                            if was_running && input.restart_daemon {
+                            if was_running && restart_daemon && can_restart() {
                                 match ops.start_daemon() {
                                     Ok(()) => daemon_restarted = true,
                                     Err(error) => {
@@ -300,6 +414,9 @@ fn save_with_ops(
                             }
                         }
                         Err(error) => {
+                            if is_privacy_shrink {
+                                state.record_manual_stop();
+                            }
                             sharing_shutdown_unconfirmed = true;
                             warning = Some(format!(
                                 "配置已保存，但无法确认旧后台已停止共享（{error}），请手动检查或停止后台进程"
@@ -307,10 +424,15 @@ fn save_with_ops(
                         }
                     }
                 }
-            } else if input.restart_daemon {
+            } else if restart_daemon {
                 if was_running {
-                    match ops.stop_daemon().and_then(|()| ops.start_daemon()) {
-                        Ok(()) => daemon_restarted = true,
+                    match ops.stop_daemon().and_then(|()| {
+                        if !can_restart() {
+                            return Ok(false);
+                        }
+                        ops.start_daemon().map(|()| true)
+                    }) {
+                        Ok(restarted) => daemon_restarted = restarted,
                         Err(error) => {
                             warning = Some(format!("配置已保存，但重启后台失败：{error}"));
                         }
@@ -334,15 +456,20 @@ fn save_with_ops(
 }
 
 #[tauri::command]
-pub async fn settings_load(state: State<'_, AppState>) -> CommandResult<SettingsSnapshotDto> {
+pub async fn settings_load(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CommandResult<SettingsSnapshotDto> {
     let prefs = UiPrefs {
         minimize_to_tray: state.minimize_to_tray(),
         notifications_enabled: state.notifications_enabled(),
         tray_available: state.tray_available(),
     };
-    tauri::async_runtime::spawn_blocking(move || build_snapshot_with(&RealConfigOps, prefs))
-        .await
-        .map_err(|_| CommandError::new("internal", "读取配置任务中断"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        build_snapshot_with(app.state::<AppState>().inner(), prefs)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "读取配置任务中断"))?
 }
 
 #[tauri::command]
@@ -356,10 +483,12 @@ pub async fn settings_save(
         notifications_enabled: state.notifications_enabled(),
         tray_available: state.tray_available(),
     };
-    let result =
-        tauri::async_runtime::spawn_blocking(move || save_with_ops(&RealConfigOps, input, prefs))
-            .await
-            .map_err(|_| CommandError::new("internal", "保存配置任务中断"))?;
+    let handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        save_with_ops(handle.state::<AppState>().inner(), input, prefs)
+    })
+    .await
+    .map_err(|_| CommandError::new("internal", "保存配置任务中断"))?;
     if result.is_ok() {
         tray::refresh_now(&app);
     }
@@ -369,6 +498,7 @@ pub async fn settings_save(
 pub(crate) fn toggle_clipboard_from_tray(
     app: &AppHandle,
     enabled: bool,
+    expected_revision: Option<String>,
 ) -> CommandResult<SaveConfigResultDto> {
     let state = app.state::<AppState>();
     let prefs = UiPrefs {
@@ -376,28 +506,11 @@ pub(crate) fn toggle_clipboard_from_tray(
         notifications_enabled: state.notifications_enabled(),
         tray_available: state.tray_available(),
     };
-    let snapshot = build_snapshot_with(&RealConfigOps, prefs)?;
-    let mut next = snapshot.config;
-    if enabled {
-        next.clipboard = true;
-    } else {
-        next.clipboard = false;
-        next.long_text = false;
-        next.images = false;
-        next.files = None;
-    }
-    let mode = if enabled {
-        SaveMode::ExplicitConsent
-    } else {
-        SaveMode::SaveOnly
-    };
     save_with_ops(
-        &RealConfigOps,
-        SaveConfigInput {
-            config: next,
-            expected_revision: snapshot.config_revision,
-            mode,
-            restart_daemon: true,
+        state.inner(),
+        ConfigUpdate::TrayClipboard {
+            target: enabled,
+            expected_revision,
         },
         prefs,
     )
@@ -451,8 +564,10 @@ pub async fn open_files_folder() -> CommandResult<()> {
 }
 
 #[tauri::command]
-pub async fn autostart_set(enabled: bool) -> CommandResult<bool> {
+pub async fn autostart_set(app: AppHandle, enabled: bool) -> CommandResult<bool> {
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _lifecycle = state.lock_lifecycle();
         if enabled {
             let exe = daemon_exe::resolve().map_err(CommandError::from)?;
             autostart::configure_for(&exe, true).map_err(CommandError::from)?;
@@ -488,9 +603,11 @@ mod tests {
 
     struct MockState {
         authorized_scope: Option<[u8; 32]>,
+        authorization_unavailable: bool,
         precheck_err: Option<String>,
         authorize_err: Option<String>,
         daemon_state: DaemonRuntimeState,
+        live_clipboard: bool,
         stop_err: Option<String>,
         start_err: Option<String>,
         stop_calls: usize,
@@ -501,6 +618,7 @@ mod tests {
     struct MockConfigOps {
         path: PathBuf,
         state: Arc<Mutex<MockState>>,
+        app: Arc<AppState>,
         on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
         on_authorize: Option<Arc<dyn Fn() + Send + Sync>>,
     }
@@ -509,8 +627,11 @@ mod tests {
         fn new(path: PathBuf) -> Self {
             Self {
                 path,
+                app: Arc::new(AppState::default()),
                 state: Arc::new(Mutex::new(MockState {
+                    live_clipboard: false,
                     authorized_scope: None,
+                    authorization_unavailable: false,
                     precheck_err: None,
                     authorize_err: None,
                     daemon_state: DaemonRuntimeState::Stopped,
@@ -566,16 +687,24 @@ mod tests {
     }
 
     impl ConfigOps for MockConfigOps {
+        fn app_state(&self) -> &AppState {
+            &self.app
+        }
+
         fn config_path(&self) -> io::Result<PathBuf> {
             Ok(self.path.clone())
         }
 
         fn is_authorized(&self, config: &Config) -> io::Result<bool> {
+            let state = self.state.lock().unwrap();
+            if state.authorization_unavailable {
+                return Err(io::Error::other("authorization unavailable"));
+            }
             if !config.clipboard {
                 return Ok(false);
             }
             let scope = config.scope()?;
-            Ok(self.state.lock().unwrap().authorized_scope == Some(scope))
+            Ok(state.authorized_scope == Some(scope))
         }
 
         fn precheck_authorization(&self) -> io::Result<()> {
@@ -597,8 +726,17 @@ mod tests {
             Ok(())
         }
 
-        fn probe_daemon(&self) -> DaemonRuntimeState {
-            self.state.lock().unwrap().daemon_state
+        fn daemon_status(&self) -> Option<Status> {
+            let state = self.state.lock().unwrap();
+            match state.daemon_state {
+                DaemonRuntimeState::Unknown => None,
+                DaemonRuntimeState::Stopped => Some(Status::stopped()),
+                DaemonRuntimeState::Running => Some(Status {
+                    pid: Some(42),
+                    clipboard: state.live_clipboard,
+                    ..Status::stopped()
+                }),
+            }
         }
 
         fn stop_daemon(&self) -> io::Result<()> {
@@ -627,6 +765,333 @@ mod tests {
         fn autostart_state(&self) -> (bool, bool) {
             (true, false)
         }
+    }
+
+    #[test]
+    fn failed_privacy_shrink_supersedes_queued_auto_and_manual_launches() {
+        for failure in ["write", "authorize", "stop_reply"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("config.toml");
+            let current = Config {
+                clipboard: true,
+                images: true,
+                ..Config::default()
+            };
+            current.save(&path).unwrap();
+            let mut ops = MockConfigOps::new(path.clone());
+            ops.set_authorized_scope(Some(current.scope().unwrap()));
+            ops.set_daemon_state(DaemonRuntimeState::Running);
+            if failure == "authorize" {
+                ops.set_authorize_err(Some("vault unavailable"));
+            } else if failure == "stop_reply" {
+                ops.set_stop_err(Some("IPC timeout"));
+            }
+            let app = ops.app.clone();
+            crate::startup::tests::assert_cancelled_while_waiting(&app, &path, |ready| {
+                let destination = path.clone();
+                let server = ops.state.clone();
+                let queued = Arc::new(Barrier::new(2));
+                let writer = queued.clone();
+                ops.on_stop = Some(Arc::new(move || {
+                    // The real ConfigLock is held; release the prechecked reader now.
+                    ready.wait();
+                    writer.wait(); // Let a manual request capture the generation mid-transaction.
+                    writer.wait(); // Wait for it to reach ConfigReadLock acquisition.
+                    if failure == "stop_reply" {
+                        server.lock().unwrap().daemon_state = DaemonRuntimeState::Stopped;
+                    } else if failure == "write" {
+                        fs::rename(&destination, destination.with_extension("backup")).unwrap();
+                        fs::create_dir(&destination).unwrap();
+                    }
+                }));
+                thread::scope(|scope| {
+                    let launch = scope.spawn(|| {
+                        queued.wait();
+                        crate::commands::daemon::launch_with(
+                            &app,
+                            app.stop_generation(),
+                            || {
+                                queued.wait();
+                                Ok(path.clone())
+                            },
+                            || panic!("queued launch reached daemon"),
+                        )
+                    });
+                    let err = save_with_ops(
+                        &ops,
+                        SaveConfigInput {
+                            config: ConfigDto {
+                                images: false,
+                                ..ConfigDto::from(&current)
+                            },
+                            expected_revision: current.revision(true).unwrap(),
+                            mode: SaveMode::ShrinkConsent,
+                            restart_daemon: true,
+                        },
+                        UiPrefs::default(),
+                    )
+                    .unwrap_err();
+                    if failure == "stop_reply" {
+                        assert_eq!(err.code, "daemon_stop_failed");
+                        assert_eq!(
+                            err.message,
+                            "未能确认后台停止，未修改配置与授权：IPC timeout"
+                        );
+                        assert_eq!(Config::load(&path).unwrap(), current);
+                        assert_eq!(ops.authorized_scope(), Some(current.scope().unwrap()));
+                    } else {
+                        assert_eq!(err.code == "authorize_failed", failure == "authorize");
+                    }
+                    assert_eq!(launch.join().unwrap().unwrap_err().code, "superseded");
+                });
+                assert_eq!(ops.stop_calls(), 1);
+                assert_eq!(ops.start_calls(), 0);
+                assert_eq!(ops.daemon_state(), DaemonRuntimeState::Stopped);
+            });
+        }
+    }
+
+    #[test]
+    fn manual_stop_during_authorization_supersedes_restart_and_rollback_restart() {
+        for fail_auth in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut ops = MockConfigOps::new(root.path().join("config.toml"));
+            ops.set_daemon_state(DaemonRuntimeState::Running);
+            if fail_auth {
+                ops.set_authorize_err(Some("denied"));
+            }
+            let pause = Arc::new(Barrier::new(2));
+            let worker = pause.clone();
+            ops.on_authorize = Some(Arc::new(move || {
+                worker.wait();
+                worker.wait();
+            }));
+            thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    save_with_ops(
+                        &ops,
+                        ConfigUpdate::TrayClipboard {
+                            target: true,
+                            expected_revision: Config::default().revision(false).ok(),
+                        },
+                        UiPrefs::default(),
+                    )
+                });
+                pause.wait();
+                ops.app.record_manual_stop();
+                pause.wait();
+                let result = writer.join().unwrap();
+                if fail_auth {
+                    assert_eq!(result.unwrap_err().code, "authorize_failed");
+                } else {
+                    assert!(!result.unwrap().daemon_restarted);
+                }
+            });
+            assert_eq!(ops.stop_calls(), 1);
+            assert_eq!(ops.start_calls(), 0);
+            assert_eq!(ops.daemon_state(), DaemonRuntimeState::Stopped);
+        }
+    }
+
+    #[test]
+    fn repeated_disable_reports_unconfirmed_when_disk_is_off_but_live_sharing_persists() {
+        let root = tempfile::tempdir().unwrap();
+        let ops = MockConfigOps::new(root.path().join("config.toml"));
+        ops.set_daemon_state(DaemonRuntimeState::Running);
+        ops.state.lock().unwrap().live_clipboard = true;
+        ops.set_stop_err(Some("IPC timeout"));
+        let off = Config::default();
+        let stop_gen = ops.app.stop_generation();
+        let result = save_with_ops(
+            &ops,
+            SaveConfigInput {
+                config: ConfigDto::from(&off),
+                expected_revision: off.revision(false).unwrap(),
+                mode: SaveMode::SaveOnly,
+                restart_daemon: true,
+            },
+            UiPrefs::default(),
+        )
+        .unwrap();
+        assert!(result.sharing_shutdown_unconfirmed);
+        assert!(ops.app.stop_generation() > stop_gen);
+        assert_eq!(ops.stop_calls(), 1);
+        assert_eq!(ops.start_calls(), 0);
+    }
+
+    #[test]
+    fn blank_named_device_never_becomes_discovery_or_a_grant() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let current = Config {
+            name: Some("Phone A".into()),
+            ..Config::default()
+        };
+        current.save(&path).unwrap();
+        let ops = MockConfigOps::new(path.clone());
+        ops.set_daemon_state(DaemonRuntimeState::Running);
+        for name in ["", "  \t　"] {
+            for mode in [SaveMode::SaveOnly, SaveMode::ExplicitConsent] {
+                let input = SaveConfigInput {
+                    config: ConfigDto {
+                        name: Some(name.into()),
+                        clipboard: mode == SaveMode::ExplicitConsent,
+                        ..ConfigDto::from(&current)
+                    },
+                    expected_revision: current.revision(false).unwrap(),
+                    mode,
+                    restart_daemon: true,
+                };
+                let err = save_with_ops(&ops, input, UiPrefs::default()).unwrap_err();
+                assert_eq!(err.code, "invalid_input");
+                assert_eq!(err.message, "指定设备模式下请输入设备广播全名");
+            }
+        }
+        assert_eq!(Config::load(&path).unwrap(), current);
+        assert_eq!(ops.authorized_scope(), None);
+        assert_eq!(ops.stop_calls(), 0);
+    }
+
+    #[test]
+    fn queued_tray_grant_requires_the_displayed_device_and_authorization_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let named = Config {
+            name: Some("Phone A".into()),
+            ..Config::default()
+        };
+        named.save(&path).unwrap();
+        let ops = MockConfigOps::new(path.clone());
+        let enable = |expected_revision| {
+            save_with_ops(
+                &ops,
+                ConfigUpdate::TrayClipboard {
+                    target: true,
+                    expected_revision,
+                },
+                UiPrefs::default(),
+            )
+        };
+        let displayed = named.revision(false).unwrap();
+        let writer = ConfigLock::acquire(&path).unwrap();
+        let ready = Barrier::new(2);
+        thread::scope(|scope| {
+            let click = scope.spawn(|| {
+                ready.wait();
+                enable(Some(displayed))
+            });
+            ready.wait();
+            writer.save(&Config::default()).unwrap();
+            drop(writer);
+            assert_eq!(click.join().unwrap().unwrap_err().code, "stale_config");
+        });
+        assert_eq!(enable(None).unwrap_err().code, "stale_config");
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
+        assert_eq!(ops.authorized_scope(), None);
+        let off = Config::default().revision(false).unwrap();
+        enable(Some(off.clone())).unwrap();
+        assert_eq!(enable(Some(off.clone())).unwrap_err().code, "stale_config");
+        save_with_ops(
+            &ops,
+            ConfigUpdate::TrayClipboard {
+                target: false,
+                expected_revision: Some(off),
+            },
+            UiPrefs::default(),
+        )
+        .unwrap();
+        assert!(!Config::load(&path).unwrap().clipboard);
+    }
+
+    #[test]
+    fn tray_revokes_saved_sharing_but_refuses_grants_when_authorization_is_unreadable() {
+        for runtime in [DaemonRuntimeState::Stopped, DaemonRuntimeState::Running] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("config.toml");
+            let current = Config {
+                clipboard: true,
+                long_text: true,
+                images: true,
+                files: Some(root.path().to_owned()),
+                ..Config::default()
+            };
+            current.save(&path).unwrap();
+            let ops = MockConfigOps::new(path.clone());
+            ops.set_daemon_state(runtime);
+            ops.state.lock().unwrap().authorization_unavailable = true;
+            assert!(!ops.daemon_status().unwrap().clipboard);
+            let apply = |target| {
+                save_with_ops(
+                    &ops,
+                    ConfigUpdate::TrayClipboard {
+                        target,
+                        expected_revision: Some(current.revision(false).unwrap()),
+                    },
+                    UiPrefs::default(),
+                )
+            };
+            assert_eq!(
+                apply(true).unwrap_err().message,
+                "authorization unavailable"
+            );
+            assert_eq!(Config::load(&path).unwrap(), current);
+            assert_eq!(ops.stop_calls(), 0);
+            assert_eq!(ops.authorized_scope(), None);
+
+            apply(false).unwrap();
+            assert_eq!(Config::load(&path).unwrap(), Config::default());
+            assert_eq!(
+                ops.stop_calls(),
+                usize::from(runtime == DaemonRuntimeState::Running)
+            );
+        }
+    }
+
+    #[test]
+    fn tray_rechecks_direction_and_never_reauthorizes_residual_scopes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let stale = Config {
+            clipboard: true,
+            long_text: true,
+            images: true,
+            files: Some(root.path().to_owned()),
+            ..Config::default()
+        };
+        stale.save(&path).unwrap();
+        let ops = MockConfigOps::new(path.clone());
+        let apply = |target| {
+            save_with_ops(
+                &ops,
+                ConfigUpdate::TrayClipboard {
+                    target,
+                    expected_revision: Some(
+                        build_snapshot_with(&ops, UiPrefs::default())
+                            .unwrap()
+                            .config_revision,
+                    ),
+                },
+                UiPrefs::default(),
+            )
+        };
+        // A stale "close" click against an already inactive scope must never grant it.
+        apply(false).unwrap();
+        assert_eq!(ops.authorized_scope(), None);
+        assert_eq!(Config::load(&path).unwrap(), stale);
+        let basic = Config {
+            clipboard: true,
+            ..Config::default()
+        };
+        apply(true).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), basic);
+        assert_eq!(ops.authorized_scope(), Some(basic.scope().unwrap()));
+        ops.set_precheck_err(Some("must not authorize twice"));
+        apply(true).unwrap();
+        ops.set_daemon_state(DaemonRuntimeState::Unknown);
+        assert_eq!(apply(true).unwrap_err().code, "ipc_unknown");
+        ops.set_stop_err(Some("offline"));
+        assert!(apply(false).unwrap().sharing_shutdown_unconfirmed);
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
     }
 
     #[test]
@@ -902,6 +1367,7 @@ mod tests {
         let ops_b = MockConfigOps {
             path: path.clone(),
             state: ops_a.state.clone(),
+            app: ops_a.app.clone(),
             on_stop: None,
             on_authorize: None,
         };

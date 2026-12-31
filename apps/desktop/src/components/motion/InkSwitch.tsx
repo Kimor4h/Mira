@@ -5,6 +5,7 @@ interface InkSwitchProps {
   onChange: (checked: boolean) => void;
   disabled?: boolean;
   label?: string;
+  describedBy?: string;
 }
 
 /**
@@ -16,6 +17,7 @@ export function InkSwitch({
   onChange,
   disabled = false,
   label,
+  describedBy,
 }: InkSwitchProps) {
   const [pressed, setPressed] = useState(false);
 
@@ -25,6 +27,7 @@ export function InkSwitch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      aria-describedby={describedBy}
       disabled={disabled}
       onPointerDown={() => !disabled && setPressed(true)}
       onPointerUp={() => setPressed(false)}

@@ -39,7 +39,7 @@ export function hasStaleActiveSharing(
 
 /**
  * Returns `true` once a fresh live IPC response confirms either that the daemon has stopped
- * or that it is running without any sharing capability disabled in `config`.
+ * or that it has finished checking credentials without activating disabled sharing.
  */
 export function shouldClearShutdownUnconfirmed(
   daemon: DaemonSnapshot | null,
@@ -47,29 +47,33 @@ export function shouldClearShutdownUnconfirmed(
   config: ConfigDto,
 ): boolean {
   if (ipcUnknown || daemon === null) return false;
-  return !daemon.pid || !hasStaleActiveSharing(daemon, config);
+  if (daemon.pid === null) return true;
+  if (
+    daemon.state === "starting" ||
+    daemon.state === "waiting_credentials"
+  ) {
+    return false;
+  }
+  return !hasStaleActiveSharing(daemon, config);
 }
 
-/**
- * Stopping an already-running daemon uses IPC (`control::stop()`) and does not require locating
- * the companion `mira` executable; only starting a stopped daemon requires it.
- */
-export function isDaemonToggleDisabled(
-  running: boolean,
-  daemon: DaemonSnapshot | null,
-  daemonBusy: DaemonAction | null,
-): boolean {
-  if (daemonBusy !== null) return true;
-  if (running) return false;
-  return daemon?.daemon_exe_found === false;
-}
-
-/**
- * Restarting the daemon needs to spawn a fresh `mira` process, so it requires the companion exe.
- */
-export function isDaemonRestartDisabled(
+/** Both connecting and reconnecting require the companion executable. */
+export function isDaemonLaunchDisabled(
   daemon: DaemonSnapshot | null,
   daemonBusy: DaemonAction | null,
 ): boolean {
   return daemonBusy !== null || daemon?.daemon_exe_found === false;
+}
+
+export type SharingKind = "clipboard" | "long_text" | "images" | "files";
+
+/** The last live flags remain actionable for revocation during an IPC outage. */
+export function isSharingActive(
+  kind: SharingKind,
+  daemon: DaemonSnapshot | null,
+  config: ConfigDto,
+  authorized: boolean,
+): boolean {
+  return Boolean(daemon?.pid && daemon[kind]) ||
+    Boolean(authorized && config.clipboard && config[kind]);
 }

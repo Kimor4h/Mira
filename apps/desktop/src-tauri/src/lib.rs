@@ -4,6 +4,7 @@ mod daemon_exe;
 mod dto;
 mod error;
 mod notify;
+mod startup;
 mod state;
 mod tray;
 
@@ -30,6 +31,8 @@ pub fn run() {
             let tray_available = tray::setup(app).is_ok();
             state.set_tray_available(tray_available);
             tray::start_monitor(app.handle().clone());
+            let token = state.begin_auto_connect();
+            startup::connect_in_background(app.handle().clone(), token);
             Ok(())
         })
         .on_window_event(|window, event| {

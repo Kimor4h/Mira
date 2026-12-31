@@ -5,8 +5,8 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -37,6 +37,10 @@ pub struct LoginLease {
 }
 
 pub struct AppState {
+    auto_connect_generation: AtomicU64,
+    login_request_generation: AtomicU64,
+    stop_generation: AtomicU64,
+    lifecycle_lock: Mutex<()>,
     login: Mutex<LoginSlot>,
     login_idle: Condvar,
     minimize_to_tray: AtomicBool,
@@ -48,6 +52,10 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            auto_connect_generation: AtomicU64::new(0),
+            login_request_generation: AtomicU64::new(0),
+            stop_generation: AtomicU64::new(0),
+            lifecycle_lock: Mutex::new(()),
             login: Mutex::new(LoginSlot::default()),
             login_idle: Condvar::new(),
             // On Windows, minimize to tray by default; on Linux/Wayland (e.g. Niri),
@@ -91,6 +99,37 @@ fn save_preferences(path: &Path, prefs: &DesktopPreferences) -> io::Result<()> {
 }
 
 impl AppState {
+    pub fn begin_auto_connect(&self) -> u64 {
+        self.auto_connect_generation.load(Ordering::Acquire)
+    }
+
+    pub fn is_auto_connect_valid(&self, token: u64) -> bool {
+        self.auto_connect_generation.load(Ordering::Acquire) == token
+    }
+
+    pub fn invalidate_auto_connect(&self) {
+        self.auto_connect_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    // Publish the intent before waiting for a running transaction to finish.
+    pub fn record_manual_stop(&self) -> u64 {
+        self.invalidate_auto_connect();
+        self.login_request_generation.fetch_add(1, Ordering::AcqRel);
+        self.stop_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn stop_generation(&self) -> u64 {
+        self.stop_generation.load(Ordering::Acquire)
+    }
+
+    /// Lock order: config (when needed), lifecycle, then login slot.
+    /// Never wait for login workers or acquire a config lock while holding this guard.
+    pub fn lock_lifecycle(&self) -> MutexGuard<'_, ()> {
+        self.lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Initializes persistent desktop preferences storage and loads saved values if present.
     pub fn init_preferences(&self, path: PathBuf) {
         let mut preferences_path = self.preferences_path.lock().unwrap();
@@ -150,15 +189,35 @@ impl AppState {
         Ok(enabled)
     }
 
+    /// Reserve before dispatching work so cancellation also covers queued requests.
+    pub fn reserve_login_request(&self) -> u64 {
+        self.invalidate_auto_connect();
+        self.login_request_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Starts a new QR login attempt, canceling any previous attempt and safely reusing
     /// the single held service lock across rapid refreshes or cancel->retry transitions.
     pub fn begin_login(
         &self,
+        request: u64,
         acquire_guard: impl FnOnce() -> io::Result<File>,
     ) -> io::Result<LoginLease> {
+        let _lifecycle = self.lock_lifecycle();
         let mut slot = self.login.lock().unwrap();
+        let check_request = || {
+            if self.login_request_generation.load(Ordering::Acquire) == request {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "扫码登录请求已取消",
+                ))
+            }
+        };
+        check_request()?;
         if slot.guard.is_none() {
             let guard = acquire_guard()?;
+            check_request()?;
             slot.guard = Some(guard);
         }
         if let Some(previous) = slot.active_cancel.take() {
@@ -173,6 +232,11 @@ impl AppState {
         Ok(LoginLease { attempt_id, cancel })
     }
 
+    /// Cancelled workers can still hold the shared service guard until cleanup.
+    pub fn is_login_active(&self) -> bool {
+        self.login.lock().unwrap().live_workers > 0
+    }
+
     /// Returns `true` iff `attempt_id` is still the latest active login attempt.
     pub fn is_current_login(&self, attempt_id: u64) -> bool {
         self.login.lock().unwrap().active_attempt_id == Some(attempt_id)
@@ -180,6 +244,7 @@ impl AppState {
 
     /// Signals the active login attempt (if any) to cancel.
     pub fn cancel_login(&self) -> bool {
+        self.login_request_generation.fetch_add(1, Ordering::AcqRel);
         let mut slot = self.login.lock().unwrap();
         if let Some(active) = slot.active_cancel.take() {
             active.store(true, Ordering::Relaxed);
@@ -243,6 +308,45 @@ mod tests {
     }
 
     #[test]
+    fn queued_login_is_cancelled_before_guard_acquisition() {
+        use std::{sync::Barrier, thread};
+
+        for interrupt in ["cancel", "stop", "new request"] {
+            let state = AppState::default();
+            let token = state.begin_auto_connect();
+            let request = state.reserve_login_request();
+            assert!(!state.is_auto_connect_valid(token));
+            let lifecycle = state.lock_lifecycle();
+            let ready = Barrier::new(2);
+            thread::scope(|scope| {
+                let registration = scope.spawn(|| {
+                    ready.wait();
+                    state.begin_login(request, || {
+                        panic!("obsolete request acquired service guard")
+                    })
+                });
+                ready.wait();
+                match interrupt {
+                    "cancel" => {
+                        state.cancel_login();
+                    }
+                    "stop" => {
+                        state.record_manual_stop();
+                    }
+                    _ => {
+                        state.reserve_login_request();
+                    }
+                }
+                drop(lifecycle);
+                let error = registration.join().unwrap().err().unwrap();
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            });
+            assert!(!state.is_login_active());
+            assert_eq!(state.login.lock().unwrap().next_attempt_id, 0);
+        }
+    }
+
+    #[test]
     fn rapid_refresh_and_cancel_retry_reuse_lock_and_suppress_stale_attempts() {
         let state = AppState::default();
         let acquisitions = AtomicUsize::new(0);
@@ -252,13 +356,17 @@ mod tests {
         };
 
         // Attempt 1 acquires the guard once.
-        let first = state.begin_login(acquire).unwrap();
+        let first = state
+            .begin_login(state.reserve_login_request(), acquire)
+            .unwrap();
         assert_eq!(first.attempt_id, 1);
         assert_eq!(acquisitions.load(Ordering::Relaxed), 1);
         assert!(state.is_current_login(1));
 
         // Consecutive refresh before Attempt 1 finishes: cancels 1, reuses guard (0 lock conflict).
-        let second = state.begin_login(acquire).unwrap();
+        let second = state
+            .begin_login(state.reserve_login_request(), acquire)
+            .unwrap();
         assert_eq!(second.attempt_id, 2);
         assert_eq!(acquisitions.load(Ordering::Relaxed), 1);
         assert!(first.cancel.load(Ordering::Relaxed));
@@ -273,7 +381,9 @@ mod tests {
         // Cancel Attempt 2 and immediately retry before Attempt 2 finishes.
         assert!(state.cancel_login());
         assert!(second.cancel.load(Ordering::Relaxed));
-        let third = state.begin_login(acquire).unwrap();
+        let third = state
+            .begin_login(state.reserve_login_request(), acquire)
+            .unwrap();
         assert_eq!(third.attempt_id, 3);
         assert_eq!(acquisitions.load(Ordering::Relaxed), 1);
         assert!(!state.is_current_login(2));
@@ -291,7 +401,9 @@ mod tests {
     fn external_lock_conflict_returns_error_without_corrupting_state() {
         let state = AppState::default();
         let err = state
-            .begin_login(|| Err(io::Error::new(io::ErrorKind::AlreadyExists, "busy")))
+            .begin_login(state.reserve_login_request(), || {
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, "busy"))
+            })
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
@@ -409,12 +521,18 @@ mod tests {
     #[test]
     fn cancel_and_wait_login_idle_reports_timeout_and_completion() {
         let state = AppState::default();
-        let lease = state.begin_login(dummy_guard).unwrap();
+        assert!(!state.is_login_active());
+        let lease = state
+            .begin_login(state.reserve_login_request(), dummy_guard)
+            .unwrap();
+        assert!(state.is_login_active());
 
         assert!(!state.cancel_and_wait_login_idle(Duration::from_millis(20)));
         assert!(lease.cancel.load(Ordering::Relaxed));
+        assert!(state.is_login_active());
 
         state.finish_login(lease.attempt_id);
+        assert!(!state.is_login_active());
         assert!(state.cancel_and_wait_login_idle(Duration::from_millis(20)));
     }
 }

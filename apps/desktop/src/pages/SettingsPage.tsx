@@ -17,6 +17,8 @@ import {
   X,
 } from "lucide-react";
 import { useMemo } from "react";
+import type { SharingPatch } from "@/hooks/useSettings";
+import { isSharingActive, type SharingKind } from "@/lib/daemonState";
 import { DetentSlider } from "@/components/motion/DetentSlider";
 import { InkSwitch } from "@/components/motion/InkSwitch";
 import { SlidingSegmented } from "@/components/motion/SlidingSegmented";
@@ -27,6 +29,7 @@ import { StatusBadge } from "@/components/ui/StatusBadge";
 import {
   sameSharingScope,
   type ConfigDto,
+  type DaemonSnapshot,
   type DeviceDto,
   type SaveMode,
   type SettingsSnapshotDto,
@@ -36,6 +39,12 @@ import {
 interface SettingsPageProps {
   snapshot: SettingsSnapshotDto | null;
   draft: ConfigDto;
+  daemon: DaemonSnapshot | null;
+  daemonUnknown: boolean;
+  hasUnsavedTargetChange: boolean;
+  invalidTarget: boolean;
+  staleSharingActive: boolean;
+  awaitingConfigStatus: boolean;
   sessionSaved: boolean;
   loading: boolean;
   saving: boolean;
@@ -50,9 +59,7 @@ interface SettingsPageProps {
   onUpdateDraft: (patch: Partial<ConfigDto>) => void;
   onResetDraft: () => void;
   onSave: (mode: SaveMode, restartDaemon: boolean) => Promise<boolean>;
-  onApplySharingPatch: (
-    patch: Partial<Pick<ConfigDto, "clipboard" | "long_text" | "images" | "files">>,
-  ) => void;
+  onApplySharingPatch: (patch: SharingPatch) => void;
   onNotify: (
     tone: "success" | "error" | "info",
     title: string,
@@ -87,14 +94,15 @@ function folderDisplayName(path: string | null): string {
   return parts[parts.length - 1] ?? path;
 }
 
-function normalizeTargetName(value: string | null): string | null {
-  const trimmed = value?.trim() ?? "";
-  return trimmed.length > 0 ? trimmed : null;
-}
-
 export function SettingsPage({
   snapshot,
   draft,
+  daemon,
+  daemonUnknown,
+  hasUnsavedTargetChange,
+  invalidTarget,
+  staleSharingActive,
+  awaitingConfigStatus,
   sessionSaved,
   loading,
   saving,
@@ -131,23 +139,15 @@ export function SettingsPage({
     if (!snapshot) return false;
     const saved = snapshot.config;
     return (
-      !sameSharingScope(draft, saved) || draft.idle_timeout !== saved.idle_timeout
+      invalidTarget || !sameSharingScope(draft, saved) || draft.idle_timeout !== saved.idle_timeout
     );
-  }, [draft, snapshot]);
+  }, [draft, invalidTarget, snapshot]);
 
   const needsAuthorization = useMemo(() => {
     if (!draft.clipboard) return false;
     if (!snapshot) return true;
     return !snapshot.sharing_authorized || !sameSharingScope(draft, snapshot.config);
   }, [draft, snapshot]);
-
-  const hasUnsavedTargetChange = useMemo(() => {
-    if (!snapshot) return false;
-    return (
-      normalizeTargetName(draft.name) !==
-      normalizeTargetName(snapshot.config.name)
-    );
-  }, [draft.name, snapshot]);
 
   const handleModeChange = (mode: TargetMode) => {
     if (mode === "auto") {
@@ -160,6 +160,7 @@ export function SettingsPage({
   };
 
   const handlePrimarySave = async () => {
+    if (invalidTarget || (needsAuthorization && daemonUnknown)) return;
     if (needsAuthorization && !sessionSaved) {
       onNotify(
         "info",
@@ -168,48 +169,37 @@ export function SettingsPage({
       );
       return;
     }
+    if (needsAuthorization && !snapshot?.sharing_authorized) {
+      if (isDirty) await onSave("save_only", true);
+      else onApplySharingPatch({ clipboard: true });
+      return;
+    }
     await onSave(needsAuthorization ? "explicit_consent" : "save_only", true);
-  };
-
-  const guardTargetBeforeEnable = (enabling: boolean): boolean => {
-    if (!enabling || !hasUnsavedTargetChange) return true;
-    onNotify(
-      "info",
-      "请先保存目标设备变更",
-      "你已修改连接目标设备尚未保存，请先点击底部「保存」确认目标范围后再开启共享。",
-    );
-    return false;
-  };
-
-  const handleSharingPatch = (
-    patch: Partial<Pick<ConfigDto, "clipboard" | "long_text" | "images" | "files">>,
-  ) => {
-    const enabling =
-      patch.clipboard === true ||
-      patch.long_text === true ||
-      patch.images === true ||
-      (patch.files !== undefined && patch.files !== null);
-    if (!guardTargetBeforeEnable(enabling)) {
-      return;
-    }
-    onApplySharingPatch(patch);
-  };
-
-  const handlePickFilesFolder = () => {
-    if (!guardTargetBeforeEnable(true)) {
-      return;
-    }
-    onPickFilesFolder();
   };
 
   const sharingDisabled = saving || loading || snapshot === null;
   const savedSharing = snapshot?.config ?? draft;
 
-  const sharingBadge = savedSharing.clipboard
-    ? snapshot?.sharing_authorized
-      ? { label: "已启用", tone: "emerald" as const }
-      : { label: "待生效", tone: "amber" as const }
-    : { label: "已关闭", tone: "slate" as const };
+  function sharingControl(kind: SharingKind) {
+    const checked = isSharingActive(kind, daemon, savedSharing, Boolean(snapshot?.sharing_authorized));
+    return { checked, disabled: sharingDisabled || ((daemonUnknown || invalidTarget) && !checked) };
+  }
+
+  function sharingBadge() {
+    if (daemonUnknown) return <StatusBadge label="状态未知" tone="amber" />;
+    if (staleSharingActive) return <StatusBadge label="旧共享仍在运行" tone="rose" />;
+    const authorized = savedSharing.clipboard && snapshot?.sharing_authorized;
+    const waiting = authorized && daemon?.pid && (
+      !daemon.clipboard ||
+      (savedSharing.long_text && !daemon.long_text) ||
+      (savedSharing.images && !daemon.images) ||
+      (savedSharing.files && !daemon.files)
+    );
+    if (awaitingConfigStatus || waiting) return <StatusBadge label="待生效" tone="amber" />;
+    if (authorized) return <StatusBadge label="已启用" tone="emerald" />;
+    if (savedSharing.clipboard) return <StatusBadge label="待授权" tone="amber" />;
+    return <StatusBadge label="已关闭" tone="slate" />;
+  }
 
   const showSaveBar = isDirty || needsAuthorization;
 
@@ -246,11 +236,18 @@ export function SettingsPage({
             <input
               type="text"
               value={draft.name ?? ""}
+              aria-invalid={invalidTarget}
+              aria-describedby={invalidTarget ? "target-name-error" : undefined}
               onChange={(e) => onUpdateDraft({ name: e.target.value })}
               placeholder="设备广播全名，例如 Redmi K40 Gaming"
               maxLength={255}
               className="w-full rounded-lg border border-[var(--mira-border-strong)] bg-[var(--mira-surface)] px-2.5 py-1 text-xs text-[var(--mira-text)] outline-none focus:border-blue-500"
             />
+            {invalidTarget && (
+              <p id="target-name-error" className="text-[11px] text-rose-700 dark:text-rose-300">
+                请输入设备广播全名
+              </p>
+            )}
             {uniqueDeviceNames.length > 0 && (
               <div className="flex flex-wrap items-center gap-1">
                 {uniqueDeviceNames.map((name) => (
@@ -282,9 +279,14 @@ export function SettingsPage({
       <Card>
         <CardHeader
           title="剪贴板与文件共享"
-          action={<StatusBadge label={sharingBadge.label} tone={sharingBadge.tone} />}
+          action={sharingBadge()}
         />
 
+        {daemonUnknown && (
+          <div role="status" className="mb-2 rounded-xl border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+            暂时无法确认后台状态。当前可关闭或收紧共享，恢复连接后可开启新权限。
+          </div>
+        )}
         {hasUnsavedTargetChange && (
           <div className="mb-2 rounded-xl border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
             目标设备变更尚未保存；开启或扩展共享前请先点击底部「保存」确认生效范围。
@@ -299,18 +301,17 @@ export function SettingsPage({
                 <Clipboard className="h-3.5 w-3.5" />
               </div>
               <InkSwitch
-                checked={savedSharing.clipboard}
-                onChange={(clipboard) => handleSharingPatch({ clipboard })}
-                disabled={sharingDisabled}
+                {...sharingControl("clipboard")}
+                onChange={(clipboard) => onApplySharingPatch({ clipboard })}
                 label="启用短文本剪贴板双向同步"
               />
             </div>
             <div>
               <div className="text-xs font-medium text-[var(--mira-text)]">
-                短文本
+                剪贴板内容同步
               </div>
               <div className="text-[10px] text-[var(--mira-text-muted)]">
-                UTF-8 ≤ 3 KiB
+                短文本 UTF-8 ≤ 3 KiB
               </div>
             </div>
           </div>
@@ -322,15 +323,8 @@ export function SettingsPage({
                 <FileText className="h-3.5 w-3.5" />
               </div>
               <InkSwitch
-                checked={savedSharing.long_text}
-                onChange={(long_text) =>
-                  handleSharingPatch(
-                    long_text
-                      ? { clipboard: true, long_text: true }
-                      : { long_text: false },
-                  )
-                }
-                disabled={sharingDisabled}
+                {...sharingControl("long_text")}
+                onChange={(long_text) => onApplySharingPatch({ long_text })}
                 label="启用实验性长文本同步"
               />
             </div>
@@ -351,15 +345,8 @@ export function SettingsPage({
                 <ImageIcon className="h-3.5 w-3.5" />
               </div>
               <InkSwitch
-                checked={savedSharing.images}
-                onChange={(images) =>
-                  handleSharingPatch(
-                    images
-                      ? { clipboard: true, images: true }
-                      : { images: false },
-                  )
-                }
-                disabled={sharingDisabled}
+                {...sharingControl("images")}
+                onChange={(images) => onApplySharingPatch({ images })}
                 label="启用实验性单张图片同步"
               />
             </div>
@@ -396,7 +383,7 @@ export function SettingsPage({
                       type="button"
                       title="关闭文件共享"
                       aria-label="关闭文件共享"
-                      onClick={() => handleSharingPatch({ files: null })}
+                      onClick={() => onApplySharingPatch({ files: null })}
                       disabled={sharingDisabled}
                       className="mira-pressable flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-[var(--mira-text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
                     >
@@ -406,8 +393,8 @@ export function SettingsPage({
                 )}
                 <button
                   type="button"
-                  onClick={handlePickFilesFolder}
-                  disabled={sharingDisabled || pickingFolder}
+                  onClick={onPickFilesFolder}
+                  disabled={sharingDisabled || daemonUnknown || invalidTarget || pickingFolder}
                   className="mira-pressable cursor-pointer rounded-lg border border-[var(--mira-border-strong)] bg-[var(--mira-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mira-text)] hover:border-blue-500/40 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {pickingFolder ? "选择中" : savedSharing.files ? "更换" : "选目录"}
@@ -441,7 +428,7 @@ export function SettingsPage({
                 桌面自启
               </div>
               <div className="truncate text-[10px] text-[var(--mira-text-muted)]">
-                {snapshot?.autostart_supported === false ? "未找到 mira" : "自启后台"}
+                {snapshot?.autostart_supported === false ? "未找到 mira" : "登录系统时连接"}
               </div>
             </div>
           </div>
@@ -552,7 +539,7 @@ export function SettingsPage({
       {showSaveBar && (
         <div className="mira-toast-enter mira-surface flex items-center justify-between gap-2 rounded-2xl px-3 py-2">
           <span className="text-xs font-medium text-[var(--mira-text-secondary)]">
-            {isDirty ? "有未保存的配置" : "共享配置待生效"}
+            {isDirty ? "有未保存的配置" : "共享配置待授权"}
           </span>
           <div className="flex items-center gap-1.5">
             {isDirty && (
@@ -571,7 +558,7 @@ export function SettingsPage({
               size="sm"
               icon={<Save className="h-3.5 w-3.5" />}
               onClick={() => void handlePrimarySave()}
-              disabled={loading || saving}
+              disabled={loading || saving || invalidTarget || (daemonUnknown && needsAuthorization)}
             >
               {saving ? "保存中" : isDirty ? "保存" : "立即启用"}
             </Button>
