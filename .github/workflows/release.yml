@@ -222,10 +222,16 @@ jobs:
           fi
           deb="${debs[0]}"
           rpm_pkg="${rpms[0]}"
-          dpkg-deb -c "$deb" | grep -Eq '^-rwx.+(\./|/)usr/bin/mira$'
-          dpkg-deb -c "$deb" | grep -Eq '^-rwx.+(\./|/)usr/bin/mira-desktop$'
-          rpm -qlvp "$rpm_pkg" | grep -Eq '^-rwx.+/usr/bin/mira$'
-          rpm -qlvp "$rpm_pkg" | grep -Eq '^-rwx.+/usr/bin/mira-desktop$'
+          deb_list="$(dpkg-deb -c "$deb")"
+          rpm_list="$(rpm -qlvp "$rpm_pkg")"
+          echo "=== .deb contents ==="
+          echo "$deb_list"
+          echo "=== .rpm contents ==="
+          echo "$rpm_list"
+          grep -Eq '^-rwx.+[[:space:]](\./|/)?usr/bin/mira$' <<< "$deb_list"
+          grep -Eq '^-rwx.+[[:space:]](\./|/)?usr/bin/mira-desktop$' <<< "$deb_list"
+          grep -Eq '^-rwx.+[[:space:]]/usr/bin/mira$' <<< "$rpm_list"
+          grep -Eq '^-rwx.+[[:space:]]/usr/bin/mira-desktop$' <<< "$rpm_list"
           cp "$deb" release-assets/
           cp "$rpm_pkg" release-assets/
 
