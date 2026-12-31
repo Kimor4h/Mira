@@ -402,7 +402,7 @@ impl Lifetime<'_> {
             Self::Probe(_) => false,
             Self::AutoProbe {
                 claim, gate, until, ..
-            } => !connected && (now >= *until || claim.is_claimed() || gate.is_stopped()),
+            } => gate.is_stopped() || (!connected && (now >= *until || claim.is_claimed())),
             Self::Persistent { stop, until, .. } => {
                 stop.load(std::sync::atomic::Ordering::Acquire)
                     || until.is_some_and(|end| now >= end)

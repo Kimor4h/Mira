@@ -806,6 +806,26 @@ fn unresponsive_peer_still_times_out_within_idle_bound() {
 }
 
 #[test]
+fn autoprobe_winner_holds_past_search_deadline_until_explicit_stop() {
+    let gate = HandshakeGate::new();
+    let claim = ProbeClaim::default();
+    let until = Instant::now() + Duration::from_secs(1);
+    let lifetime = Lifetime::AutoProbe {
+        claim: &claim,
+        gate: &gate,
+        generation: 1,
+        until,
+        hold: Duration::from_secs(30),
+    };
+    assert!(claim.try_claim(1, &gate));
+    assert!(!gate.try_cancel_handshake());
+    assert!(!lifetime.stopped(true, until));
+    claim.abort();
+    gate.stop();
+    assert!(lifetime.stopped(true, until));
+}
+
+#[test]
 fn cancelled_handshakes_send_zero_initial_packets() {
     let (ca, der) = test_ca();
     let signer = SigningKey::from_slice(&[3; 32]).unwrap();
