@@ -126,6 +126,12 @@ jobs:
           cache: 'npm'
           cache-dependency-path: apps/desktop/package-lock.json
 
+      - name: Verify package versions and bundle config
+        if: runner.os == 'Linux'
+        run: |
+          node scripts/verify-version.mjs
+          node -e "JSON.parse(require('fs').readFileSync('apps/desktop/src-tauri/tauri.bundle.conf.json', 'utf8'))"
+
       - name: Install frontend dependencies, test, and build
         working-directory: apps/desktop
         run: |

@@ -1,0 +1,286 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: 1
+
+jobs:
+  verify:
+    name: Verify release metadata
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - id: meta
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            node scripts/verify-version.mjs --tag "$TAG"
+            VERSION="${TAG#v}"
+          else
+            node scripts/verify-version.mjs
+            VERSION="$(node -p "require('./apps/desktop/package.json').version")"
+            TAG="v${VERSION}"
+          fi
+          node -e "JSON.parse(require('fs').readFileSync('apps/desktop/src-tauri/tauri.bundle.conf.json', 'utf8'))"
+          PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build release (${{ matrix.label }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - label: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,rpm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libdbus-1-dev libwayland-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+            rpm
+
+      - name: Cache Cargo (workspace)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-core-${{ matrix.label }}
+
+      - name: Cache Cargo (desktop)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: release-desktop-${{ matrix.label }}
+
+      - name: Test mira CLI
+        run: cargo test --workspace --locked
+
+      - name: Build mira CLI release
+        run: cargo build --release --locked
+
+      - name: Package CLI archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $stageName = "mira-$env:TAG-$env:TARGET"
+          $stageDir = Join-Path "cli-stage" $stageName
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "target/release/mira.exe" $stageDir
+          Copy-Item "README.md", "LICENSE" $stageDir
+          Compress-Archive -Path $stageDir -DestinationPath "release-assets/$stageName.zip" -Force
+
+      - name: Package CLI archive (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          stage_name="mira-${TAG}-${TARGET}"
+          stage_dir="cli-stage/${stage_name}"
+          mkdir -p "$stage_dir"
+          install -m 0755 target/release/mira "$stage_dir/mira"
+          cp README.md LICENSE "$stage_dir/"
+          tar -C cli-stage -czf "release-assets/${stage_name}.tar.gz" "$stage_name"
+
+      - name: Install desktop frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Test desktop frontend
+        working-directory: apps/desktop
+        run: npm test
+
+      - name: Test desktop Rust bridge
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked
+
+      - name: Build desktop installer with mira sidecar
+        working-directory: apps/desktop
+        run: npm run tauri:bundle -- --ci --bundles ${{ matrix.bundles }}
+
+      - name: Package and verify portable desktop archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/package-portable.mjs --out-dir release-assets --version "$env:VERSION"
+          if ($LASTEXITCODE -ne 0) {
+            throw "package-portable.mjs failed"
+          }
+          $portable = "release-assets/Mira_$($env:VERSION)_x64-portable.zip"
+          if (-not (Test-Path $portable)) {
+            throw "Expected portable archive not found: $portable"
+          }
+          $listing = & 7z l $portable
+          if ($LASTEXITCODE -ne 0) {
+            throw "7z failed to inspect portable archive"
+          }
+          if (-not ($listing | Select-String -Pattern '(^|[\\/ ])mira\.exe\s*$')) {
+            throw "Portable archive is missing mira.exe"
+          }
+          if (-not ($listing | Select-String -Pattern '(^|[\\/ ])mira-desktop\.exe\s*$')) {
+            throw "Portable archive is missing mira-desktop.exe"
+          }
+
+      - name: Verify and collect desktop installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installers = @(Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe")
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly 1 NSIS installer, found $($installers.Count)"
+          }
+          $installer = $installers[0]
+          $listing = & 7z l $installer.FullName
+          if ($LASTEXITCODE -ne 0) {
+            throw "7z failed to inspect NSIS installer"
+          }
+          if (-not ($listing | Select-String -Pattern '(^|[\\/ ])mira\.exe\s*$')) {
+            throw "Bundled NSIS installer is missing mira.exe sidecar"
+          }
+          if (-not ($listing | Select-String -Pattern '(^|[\\/ ])mira-desktop\.exe\s*$')) {
+            throw "Bundled NSIS installer is missing mira-desktop.exe"
+          }
+          Copy-Item $installer.FullName "release-assets/$($installer.Name)"
+
+      - name: Verify and collect desktop packages (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(apps/desktop/src-tauri/target/release/bundle/deb/*.deb)
+          rpms=(apps/desktop/src-tauri/target/release/bundle/rpm/*.rpm)
+          if [ "${#debs[@]}" -ne 1 ] || [ "${#rpms[@]}" -ne 1 ]; then
+            echo "Expected 1 .deb and 1 .rpm, found ${#debs[@]} .deb and ${#rpms[@]} .rpm" >&2
+            exit 1
+          fi
+          deb="${debs[0]}"
+          rpm_pkg="${rpms[0]}"
+          dpkg-deb -c "$deb" | grep -Eq '(\./|/)usr/bin/mira$'
+          dpkg-deb -c "$deb" | grep -Eq '(\./|/)usr/bin/mira-desktop$'
+          rpm -qlp "$rpm_pkg" | grep -Eq '^/usr/bin/mira$'
+          rpm -qlp "$rpm_pkg" | grep -Eq '^/usr/bin/mira-desktop$'
+          cp "$deb" release-assets/
+          cp "$rpm_pkg" release-assets/
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.label }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Create Draft GitHub Release
+    needs: [verify, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download built release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          LC_ALL=C sha256sum $(find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+
+      - name: Create Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          args=(
+            "$TAG"
+            release-assets/*
+            --repo "$GITHUB_REPOSITORY"
+            --draft
+            --verify-tag
+            --title "Mira $TAG"
+            --generate-notes
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"
