@@ -1,6 +1,6 @@
 //! Desensitized DTOs crossing the Rust <-> WebView boundary.
 use mira::{
-    Device, Report,
+    BleScanMode, Device, Report,
     account::cert,
     control::{Config, Phase, Status},
 };
@@ -63,6 +63,12 @@ pub struct DiscoveryReportDto {
     pub unresolved: usize,
     pub mdns_ipv4: usize,
     pub mdns_ipv6: usize,
+    pub mdns_error: bool,
+    pub ble_available: bool,
+    pub ble_extended: Option<bool>,
+    pub ble_scan_mode: Option<BleScanMode>,
+    pub ble_observed: usize,
+    pub ble_endpoints: usize,
     pub invalid: usize,
     pub missing_endpoint: usize,
     pub hint: String,
@@ -78,6 +84,12 @@ impl From<Report> for DiscoveryReportDto {
             unresolved: report.unresolved,
             mdns_ipv4: report.mdns_ipv4,
             mdns_ipv6: report.mdns_ipv6,
+            mdns_error: report.mdns_error,
+            ble_available: report.ble_available,
+            ble_extended: report.ble_extended,
+            ble_scan_mode: report.ble_scan_mode,
+            ble_observed: report.ble_observed,
+            ble_endpoints: report.ble_endpoints,
             invalid: report.invalid,
             missing_endpoint: report.missing_endpoint,
             hint,

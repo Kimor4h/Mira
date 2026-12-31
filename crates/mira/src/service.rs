@@ -361,8 +361,7 @@ where
         } else {
             Kind::Dial
         });
-        let network = recovery
-            .is_none()
+        let network = (recovery.is_none() && addr.via_mdns())
             .then(|| Network::for_peer(addr.addr))
             .flatten();
         let mut connected = None;
@@ -392,6 +391,7 @@ where
                     until,
                     idle,
                     stop,
+                    gate: None,
                     recovery,
                     named_peer: Some(&named_peer),
                     trace,

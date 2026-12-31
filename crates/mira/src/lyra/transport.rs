@@ -119,7 +119,7 @@ impl Transport {
         self.sequence = end;
         self.flush()
     }
-    fn flush(&mut self) -> anyhow::Result<()> {
+    pub(super) fn flush(&mut self) -> anyhow::Result<()> {
         for (&number, part) in self.outbound.iter_mut() {
             if part.sent.is_some_and(|last| last.elapsed() < RETRY) {
                 continue;
@@ -132,7 +132,11 @@ impl Transport {
         }
         Ok(())
     }
-    pub(super) fn ingest(&mut self, input: &[u8]) -> anyhow::Result<()> {
+    pub(super) fn ingest_with(
+        &mut self,
+        input: &[u8],
+        mut send_reply: impl FnMut(&UdpSocket, &[u8]) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
         for part in wire::segments(input).unwrap_or_default() {
             let (command, time, number) = match part.command {
                 81 if self.receiver.accept(&part, &mut self.ready)? => {
@@ -146,8 +150,17 @@ impl Transport {
                 _ => continue,
             };
             let reply = wire::packet(command, time, number, self.receiver.next, &[]);
-            self.socket.send(&reply)?;
+            if !send_reply(&self.socket, &reply)? {
+                return Ok(false);
+            }
         }
+        Ok(true)
+    }
+    pub(super) fn ingest(&mut self, input: &[u8]) -> anyhow::Result<()> {
+        let _ = self.ingest_with(input, |socket, reply| {
+            socket.send(reply)?;
+            Ok(true)
+        })?;
         Ok(())
     }
     pub(super) fn drained(&self) -> bool {
@@ -175,14 +188,36 @@ impl Transport {
         Ok(self.ready.pop_front())
     }
 
+    #[cfg(test)]
     pub fn receive(&mut self, deadline: Instant) -> anyhow::Result<Option<Vec<u8>>> {
+        self.receive_with(
+            deadline,
+            |link| {
+                link.flush()?;
+                Ok(true)
+            },
+            |socket, reply| {
+                socket.send(reply)?;
+                Ok(true)
+            },
+        )
+    }
+
+    pub(super) fn receive_with(
+        &mut self,
+        deadline: Instant,
+        mut flush: impl FnMut(&mut Self) -> anyhow::Result<bool>,
+        mut send_reply: impl FnMut(&UdpSocket, &[u8]) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         let mut datagram = [0; u16::MAX as usize];
         while self.ready.is_empty() {
             let budget = deadline.saturating_duration_since(Instant::now());
             if budget.is_zero() {
                 break;
             }
-            self.flush()?;
+            if !flush(self)? {
+                return Ok(None);
+            }
             self.socket.set_read_timeout(Some(POLL.min(budget)))?;
             let size = match self.socket.recv(&mut datagram) {
                 Ok(size) => size,
@@ -193,7 +228,9 @@ impl Transport {
                     _ => return Err(error.into()),
                 },
             };
-            self.ingest(&datagram[..size])?;
+            if !self.ingest_with(&datagram[..size], &mut send_reply)? {
+                return Ok(None);
+            }
         }
         Ok(self.ready.pop_front())
     }
@@ -274,5 +311,97 @@ mod tests {
             assert!(link.ingest(&push(1, invalid, b"two")).is_err());
             assert!(link.ready.is_empty());
         }
+    }
+
+    #[test]
+    fn cancelled_handshake_never_sends_transport_ack_or_probe_reply_for_delayed_datagram() {
+        use crate::lyra::HandshakeGate;
+        use std::sync::{Arc, Barrier};
+
+        for (name, delayed_packet) in [
+            ("data-81", push(0, 0, b"late-handshake")),
+            ("probe-83", wire::packet(83, 0, 0, 0, &[])),
+        ] {
+            let (mut link, peer) = pair();
+            let client_addr = link.local_addr().unwrap();
+            peer.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+
+            let gate = Arc::new(HandshakeGate::new());
+            let flushed = Arc::new(Barrier::new(2));
+            let cancelled = Arc::new(Barrier::new(2));
+
+            let worker_gate = Arc::clone(&gate);
+            let b_flushed = Arc::clone(&flushed);
+            let b_cancelled = Arc::clone(&cancelled);
+            let handle = std::thread::spawn(move || {
+                let mut synced = false;
+                link.receive_with(
+                    Instant::now() + Duration::from_secs(2),
+                    |transport| {
+                        let flushed_ok =
+                            match worker_gate.send_if_active(|| false, || transport.flush()) {
+                                Some(result) => {
+                                    result?;
+                                    true
+                                }
+                                None => false,
+                            };
+                        if flushed_ok && !synced {
+                            synced = true;
+                            // flush() has released send_lock and the thread is about to block in recv().
+                            b_flushed.wait();
+                            b_cancelled.wait();
+                        }
+                        Ok(flushed_ok)
+                    },
+                    |socket, reply| match worker_gate
+                        .send_if_active(|| false, || socket.send(reply))
+                    {
+                        Some(result) => {
+                            result?;
+                            Ok(true)
+                        }
+                        None => Ok(false),
+                    },
+                )
+            });
+
+            // Wait until old handshake finished flush() and released send_lock.
+            flushed.wait();
+            // Replacement handshake cancels the old gate before delivering delayed datagram.
+            assert!(gate.try_cancel_handshake(), "{name}: cancel failed");
+            peer.send_to(&delayed_packet, client_addr).unwrap();
+            cancelled.wait();
+
+            assert_eq!(
+                handle.join().unwrap().unwrap(),
+                None,
+                "{name}: cancelled receive_with should stop without delivering packet"
+            );
+            let mut buf = [0u8; 64];
+            assert!(
+                peer.recv(&mut buf).is_err(),
+                "{name}: cancelled handshake must not emit 82/84 transport reply"
+            );
+        }
+
+        // Control: an uncancelled / authenticated session still emits 82 and 84 replies normally.
+        let (mut link, peer) = pair();
+        let client_addr = link.local_addr().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        peer.send_to(&wire::packet(83, 0, 0, 0, &[]), client_addr)
+            .unwrap();
+        peer.send_to(&push(0, 0, b"ok"), client_addr).unwrap();
+        let received = link
+            .receive(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(received.as_deref(), Some(b"ok".as_slice()));
+        let mut first = [0u8; 64];
+        let mut second = [0u8; 64];
+        let n1 = peer.recv(&mut first).unwrap();
+        let n2 = peer.recv(&mut second).unwrap();
+        assert_eq!((n1, first[4]), (24, 84));
+        assert_eq!((n2, second[4]), (24, 82));
     }
 }

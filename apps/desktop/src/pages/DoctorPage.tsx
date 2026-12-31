@@ -70,7 +70,7 @@ export function DoctorPage({
             </div>
             <div>
               <p className="text-xs font-medium text-[var(--mira-text)]">
-                正在检测网络接口、mDNS 与服务状态...
+                正在检测网络接口、mDNS、BLE 与服务状态...
               </p>
               <p className="mt-0.5 text-[11px] text-[var(--mira-text-muted)]">
                 约需 5 秒完成采样
@@ -139,7 +139,7 @@ export function DoctorPage({
 
       {report && !running && (
         <Card>
-          <CardHeader title="mDNS 发现统计" />
+          <CardHeader title="设备发现统计" />
           <div className="grid grid-cols-3 gap-1.5">
             {[
               { label: "网络接口", value: report.discovery.interfaces },
@@ -152,6 +152,18 @@ export function DoctorPage({
                 value:
                   report.discovery.invalid + report.discovery.missing_endpoint,
               },
+              {
+                label: "BLE 扫描",
+                value: !report.discovery.ble_available
+                  ? "不可用"
+                  : report.discovery.ble_extended === false
+                    ? "仅传统 BLE"
+                    : report.discovery.ble_scan_mode === "legacy"
+                      ? "传统扫描（已回退）"
+                      : "可用",
+              },
+              { label: "BLE 观测设备", value: report.discovery.ble_observed ?? 0 },
+              { label: "BLE 同网端点", value: report.discovery.ble_endpoints ?? 0 },
             ].map((metric) => (
               <div
                 key={metric.label}
@@ -161,7 +173,11 @@ export function DoctorPage({
                   {metric.label}
                 </div>
                 <div className="mt-0.5 text-sm font-semibold text-[var(--mira-text)]">
-                  <OdometerNumber value={metric.value} />
+                  {typeof metric.value === "number" ? (
+                    <OdometerNumber value={metric.value} />
+                  ) : (
+                    metric.value
+                  )}
                 </div>
               </div>
             ))}

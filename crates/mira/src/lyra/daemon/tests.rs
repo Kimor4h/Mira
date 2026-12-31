@@ -2,6 +2,7 @@ use super::*;
 
 fn endpoint(address: &str) -> Endpoint {
     Endpoint {
+        media: crate::discovery::Medium::Mdns.into(),
         name: Some("test".into()),
         addr: address.parse().unwrap(),
         kind: crate::discovery::PeerKind(1),
@@ -117,6 +118,7 @@ fn idle_clock_refreshes_without_extending_hard_deadline() {
         recovery: None,
         named_peer: None,
         stop: &AtomicBool::new(false),
+        gate: None,
         until: Some(end),
         idle: Duration::from_secs(10),
     };

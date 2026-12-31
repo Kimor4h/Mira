@@ -21,7 +21,7 @@ mod discovery;
 pub mod lyra;
 pub mod service;
 
-pub use discovery::{Device, Report, discover, watch};
+pub use discovery::{BleScanMode, Device, Report, discover, watch};
 pub(crate) use discovery::{find_peer, find_until};
 
 mod clipboard_data;

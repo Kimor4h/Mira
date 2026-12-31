@@ -159,6 +159,19 @@ impl Cache {
         )
     }
 
+    #[cfg(test)]
+    pub fn simulated_expired(credentials: Credentials) -> Self {
+        Self::new(
+            Prepared {
+                credentials,
+                expires: 0,
+                sharing: None,
+            },
+            mpsc::channel().1,
+            mpsc::channel().0,
+        )
+    }
+
     pub fn current(&mut self) -> io::Result<Arc<Credentials>> {
         for update in self.updates.try_iter() {
             if let Update::Loaded(next) = update {
