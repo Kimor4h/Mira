@@ -343,6 +343,7 @@ const DEFAULT_POLL_SLICE: Duration = Duration::from_secs(50);
 const CANCELABLE_POLL_SLICE: Duration = Duration::from_secs(3);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const PRECONNECT_HEAD_START: Duration = Duration::from_millis(300);
+const MIN_IMMEDIATE_REPOLL_ELAPSED: Duration = Duration::from_secs(2);
 
 fn poll_login(reply: io::Result<Reply>, cancel: &AtomicBool) -> io::Result<Option<Value>> {
     match &reply {
@@ -357,14 +358,24 @@ fn poll_login(reply: io::Result<Reply>, cancel: &AtomicBool) -> io::Result<Optio
     Ok((code == 0).then_some(data))
 }
 
-fn poll_backoff(reply: &io::Result<Reply>) -> Duration {
-    match reply {
-        Err(error) if error.kind() == io::ErrorKind::TimedOut => Duration::ZERO,
-        Ok(Reply {
-            status: 204 | 408 | 504,
-            ..
-        }) => Duration::ZERO,
-        _ => Duration::from_secs(1),
+fn poll_backoff(reply: &io::Result<Reply>, elapsed: Duration) -> Duration {
+    if elapsed >= MIN_IMMEDIATE_REPOLL_ELAPSED
+        && matches!(
+            reply,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut
+        )
+        || (elapsed >= MIN_IMMEDIATE_REPOLL_ELAPSED
+            && matches!(
+                reply,
+                Ok(Reply {
+                    status: 204 | 408 | 504,
+                    ..
+                })
+            ))
+    {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(1)
     }
 }
 
@@ -447,8 +458,9 @@ fn sign_in(
         if budget.is_zero() {
             return Err(io::Error::other(EXPIRED));
         }
+        let poll_started = Instant::now();
         let result = get(&qr.poll, None, poll_slice.min(budget));
-        let backoff = poll_backoff(&result);
+        let backoff = poll_backoff(&result, poll_started.elapsed());
         if let Some(data) = poll_login(result, cancel)? {
             break data;
         }
@@ -493,6 +505,7 @@ fn sign_in_cancelable(
 
     // Begin attaching to the long-polling endpoint before displaying the QR code so that on cold
     // starts the server-side listener is already active when the user scans immediately.
+    let initial_started = Instant::now();
     let mut initial_rx = Some(spawn_get(&qr.poll, None, poll_slice.min(lifetime))?);
     let mut early_result = None;
     if !head_start.is_zero()
@@ -504,31 +517,45 @@ fn sign_in_cancelable(
     }
 
     let mut authorization = None;
-    if let Some(result) = early_result
-        && let Some(data) = poll_login(result, cancel)?
-    {
-        authorization = Some(data);
+    let mut pending_backoff = Duration::ZERO;
+    if let Some(result) = early_result {
+        pending_backoff = poll_backoff(&result, initial_started.elapsed());
+        if let Some(data) = poll_login(result, cancel)? {
+            authorization = Some(data);
+        }
     }
 
     if authorization.is_none() {
         check_cancelled(cancel)?;
-        show(&qr.login, lifetime)?;
+        let left = remaining();
+        if left.is_zero() {
+            return Err(io::Error::other(EXPIRED));
+        }
+        show(&qr.login, left)?;
     }
 
     let authorization = match authorization {
         Some(data) => data,
         None => loop {
             check_cancelled(cancel)?;
+            if !pending_backoff.is_zero() {
+                let wait_for = remaining().min(pending_backoff);
+                pending_backoff = Duration::ZERO;
+                sleep_cancelable(wait_for, cancel)?;
+            }
             let budget = remaining();
             if budget.is_zero() {
                 return Err(io::Error::other(EXPIRED));
             }
-            let rx = match initial_rx.take() {
-                Some(rx) => rx,
-                None => spawn_get(&qr.poll, None, poll_slice.min(budget))?,
+            let (rx, poll_started) = match initial_rx.take() {
+                Some(rx) => (rx, initial_started),
+                None => (
+                    spawn_get(&qr.poll, None, poll_slice.min(budget))?,
+                    Instant::now(),
+                ),
             };
             let result = recv_cancelable(&rx, cancel);
-            let backoff = poll_backoff(&result);
+            let backoff = poll_backoff(&result, poll_started.elapsed());
             if let Some(data) = poll_login(result, cancel)? {
                 break data;
             }

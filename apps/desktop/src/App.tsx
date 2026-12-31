@@ -19,14 +19,15 @@ import {
   describeSyncActivity,
   type ConfigDto,
   type NavTab,
-  type SyncActivityDto,
+  type SyncActivityEventDto,
 } from "@/types/mira";
 
 const MOTION_STORAGE_KEY = "mira.desktop.reduced_motion";
 
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("home");
-  const [liveActivity, setLiveActivity] = useState<SyncActivityDto | null>(null);
+  const [liveActivity, setLiveActivity] =
+    useState<SyncActivityEventDto | null>(null);
   const [animateDockPop, setAnimateDockPop] = useState(false);
   const [newlyConnectedKeys, setNewlyConnectedKeys] = useState<Set<string>>(
     () => new Set(),
@@ -231,17 +232,32 @@ export function App() {
       settings.snapshot?.notifications_enabled ?? true;
   }, [settings.snapshot?.notifications_enabled]);
 
+  // Clear stale live activity whenever the daemon stops or restarts with a new PID.
+  const currentDaemonPid = daemonRunning ? (daemon.snapshot?.pid ?? null) : null;
+  const prevDaemonPidRef = useRef<number | null>(currentDaemonPid);
+  useEffect(() => {
+    if (prevDaemonPidRef.current !== currentDaemonPid) {
+      prevDaemonPidRef.current = currentDaemonPid;
+      setLiveActivity((prev) =>
+        prev && prev.pid === currentDaemonPid && currentDaemonPid !== null
+          ? prev
+          : null,
+      );
+    }
+  }, [currentDaemonPid]);
+
   // Sync UI state immediately when user clicks dynamic tray actions or receives sync events.
   useEffect(() => {
     let active = true;
     let unlistenState: (() => void) | null = null;
     let unlistenActivity: (() => void) | null = null;
+    let unlistenFeedback: (() => void) | null = null;
 
     void daemonService
       .onStateChanged(() => {
         if (!active) return;
         void daemon.refresh();
-        void settings.reload();
+        void settings.reload({ preserveConnectionDraft: true });
       })
       .then((fn) => {
         if (active) unlistenState = fn;
@@ -270,24 +286,47 @@ export function App() {
       })
       .catch(() => {});
 
+    void daemonService
+      .onTrayFeedback((feedback) => {
+        if (!active) return;
+        if (feedback.sharing_shutdown_unconfirmed) {
+          settings.markSharingShutdownUnconfirmed();
+        }
+        toasts.push(feedback.tone, feedback.title, feedback.detail);
+      })
+      .then((fn) => {
+        if (active) unlistenFeedback = fn;
+        else fn();
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
       unlistenState?.();
       unlistenActivity?.();
+      unlistenFeedback?.();
     };
-  }, [daemon.refresh, settings.reload, toasts.push]);
+  }, [
+    daemon.refresh,
+    settings.markSharingShutdownUnconfirmed,
+    settings.reload,
+    toasts.push,
+  ]);
 
   const latestActivity = useMemo(() => {
+    if (!daemonRunning || currentDaemonPid === null) return null;
     const polled = daemon.snapshot?.activities;
     const fromSnapshot =
       polled && polled.length > 0 ? polled[polled.length - 1] : null;
-    if (!fromSnapshot) return daemonRunning ? liveActivity : null;
-    if (!liveActivity) return fromSnapshot;
-    return liveActivity.unix_secs >= fromSnapshot.unix_secs &&
-      liveActivity.seq > fromSnapshot.seq
-      ? liveActivity
-      : fromSnapshot;
-  }, [daemon.snapshot?.activities, daemonRunning, liveActivity]);
+    const matchedLive =
+      liveActivity &&
+      (liveActivity.pid === undefined || liveActivity.pid === currentDaemonPid)
+        ? liveActivity
+        : null;
+    if (!fromSnapshot) return matchedLive;
+    if (!matchedLive) return fromSnapshot;
+    return matchedLive.seq > fromSnapshot.seq ? matchedLive : fromSnapshot;
+  }, [currentDaemonPid, daemon.snapshot?.activities, daemonRunning, liveActivity]);
 
   useEffect(() => {
     if (account.notice) {
@@ -375,8 +414,10 @@ export function App() {
           <SettingsPage
             snapshot={settings.snapshot}
             draft={settings.draft}
+            sessionSaved={sessionSaved}
             loading={settings.loading}
             saving={settings.saving}
+            pickingFolder={settings.pickingFolder}
             togglingAutostart={settings.togglingAutostart}
             error={settings.error}
             knownDevices={knownDevices}
@@ -390,6 +431,7 @@ export function App() {
             onApplySharingPatch={(patch) =>
               void settings.applySharingPatch(patch, sessionSaved)
             }
+            onNotify={toasts.push}
             onToggleAutostart={(enabled) => void settings.toggleAutostart(enabled)}
             onToggleMinimizeToTray={(enabled) =>
               void settings.toggleMinimizeToTray(enabled)

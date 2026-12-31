@@ -366,7 +366,10 @@ pub async fn settings_save(
     result
 }
 
-pub(crate) fn toggle_clipboard_from_tray(app: &AppHandle, enabled: bool) -> CommandResult<()> {
+pub(crate) fn toggle_clipboard_from_tray(
+    app: &AppHandle,
+    enabled: bool,
+) -> CommandResult<SaveConfigResultDto> {
     let state = app.state::<AppState>();
     let prefs = UiPrefs {
         minimize_to_tray: state.minimize_to_tray(),
@@ -397,8 +400,7 @@ pub(crate) fn toggle_clipboard_from_tray(app: &AppHandle, enabled: bool) -> Comm
             restart_daemon: true,
         },
         prefs,
-    )?;
-    Ok(())
+    )
 }
 
 pub(crate) fn open_configured_files_folder() -> CommandResult<()> {

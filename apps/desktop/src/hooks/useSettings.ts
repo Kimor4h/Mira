@@ -33,45 +33,72 @@ export function useSettings(options: UseSettingsOptions = {}) {
   const [draft, setDraft] = useState<ConfigDto>(DEFAULT_DRAFT);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
   const [togglingAutostart, setTogglingAutostart] = useState(false);
   const [sharingShutdownUnconfirmed, setSharingShutdownUnconfirmed] =
     useState(false);
   const [error, setError] = useState<string | null>(null);
   const latestConfigRef = useRef<ConfigDto>(DEFAULT_DRAFT);
+  const snapshotRef = useRef<SettingsSnapshotDto | null>(null);
+  const pickingFolderRef = useRef(false);
 
-  const load = useCallback(async (opts?: { preserveError?: boolean }) => {
-    if (!isTauriRuntime()) {
-      setLoading(false);
-      return null;
-    }
-    setLoading(true);
-    if (!opts?.preserveError) {
-      setError(null);
-    }
-    try {
-      const next = await configService.load();
-      setSnapshot(next);
-      setDraft(next.config);
-      latestConfigRef.current = next.config;
-      if (next.daemon_state === "stopped") {
-        setSharingShutdownUnconfirmed(false);
+  const load = useCallback(
+    async (opts?: {
+      preserveError?: boolean;
+      preserveConnectionDraft?: boolean;
+    }) => {
+      if (!isTauriRuntime()) {
+        setLoading(false);
+        return null;
       }
-      return next;
-    } catch (err) {
+      setLoading(true);
       if (!opts?.preserveError) {
-        setError(extractErrorMessage(err));
+        setError(null);
       }
-      return null;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+      try {
+        const next = await configService.load();
+        snapshotRef.current = next;
+        setSnapshot(next);
+        setDraft((prev) =>
+          opts?.preserveConnectionDraft
+            ? {
+                ...next.config,
+                name: prev.name,
+                idle_timeout: prev.idle_timeout,
+              }
+            : next.config,
+        );
+        latestConfigRef.current = next.config;
+        if (next.daemon_state === "stopped") {
+          setSharingShutdownUnconfirmed(false);
+        }
+        return next;
+      } catch (err) {
+        if (!opts?.preserveError) {
+          setError(extractErrorMessage(err));
+        }
+        return null;
+      } finally {
+        setLoading(false);
+      }
+    },
+    [],
+  );
 
-  const reload = useCallback(() => load(), [load]);
+  const reload = useCallback(
+    (opts?: { preserveConnectionDraft?: boolean }) => load(opts),
+    [load],
+  );
+
+  const markSharingShutdownUnconfirmed = useCallback(() => {
+    setSharingShutdownUnconfirmed(true);
+  }, []);
 
   const syncDaemonStatus = useCallback((live: DaemonSnapshot) => {
     const nextRunning = Boolean(live.pid);
-    const nextState = nextRunning ? "running" : "stopped";
+    const nextState: SettingsSnapshotDto["daemon_state"] = nextRunning
+      ? "running"
+      : "stopped";
     setSnapshot((prev) => {
       if (
         !prev ||
@@ -79,11 +106,13 @@ export function useSettings(options: UseSettingsOptions = {}) {
       ) {
         return prev;
       }
-      return {
+      const updated = {
         ...prev,
         daemon_running: nextRunning,
         daemon_state: nextState,
       };
+      snapshotRef.current = updated;
+      return updated;
     });
     if (shouldClearShutdownUnconfirmed(live, false, latestConfigRef.current)) {
       setSharingShutdownUnconfirmed(false);
@@ -126,13 +155,14 @@ export function useSettings(options: UseSettingsOptions = {}) {
       setError(null);
       try {
         const expectedRevision =
-          expectedRevisionOverride ?? snapshot?.config_revision ?? "";
+          expectedRevisionOverride ?? snapshotRef.current?.config_revision ?? "";
         const result = await configService.save({
           config: targetConfig,
           expected_revision: expectedRevision,
           mode,
           restart_daemon: restartDaemon,
         });
+        snapshotRef.current = result.settings;
         setSnapshot(result.settings);
         setDraft((prev) =>
           preserveConnectionDraft
@@ -178,15 +208,19 @@ export function useSettings(options: UseSettingsOptions = {}) {
         setError(msg);
         onNotify?.("error", "保存配置失败", msg);
         // Always reload real disk & daemon state after any rejection or failure
-        // (e.g. stale_config, consent_required, or authorize_failed) without wiping `error`.
-        await load({ preserveError: true });
+        // (e.g. stale_config, consent_required, or authorize_failed) without wiping `error`
+        // or discarding unsaved connection edits when triggered by an instant sharing toggle.
+        await load({
+          preserveError: true,
+          preserveConnectionDraft,
+        });
         onApplied?.();
         return false;
       } finally {
         setSaving(false);
       }
     },
-    [load, onApplied, onNotify, snapshot?.config_revision],
+    [load, onApplied, onNotify],
   );
 
   const save = useCallback(
@@ -263,11 +297,12 @@ export function useSettings(options: UseSettingsOptions = {}) {
       patch: Partial<Pick<ConfigDto, "clipboard" | "long_text" | "images" | "files">>,
       sessionSaved: boolean,
     ) => {
-      if (loading || !snapshot) return false;
+      const latest = snapshotRef.current;
+      if (loading || !latest) return false;
 
-      const current = snapshot.config;
-      const expectedRevision = snapshot.config_revision;
-      const authorized = snapshot.sharing_authorized;
+      const current = latest.config;
+      const expectedRevision = latest.config_revision;
+      const authorized = latest.sharing_authorized;
 
       const next: ConfigDto = { ...current, ...patch };
       if (!next.clipboard) {
@@ -307,12 +342,13 @@ export function useSettings(options: UseSettingsOptions = {}) {
 
       return saveConfig(next, "explicit_consent", true, expectedRevision, true);
     },
-    [loading, onNotify, saveConfig, snapshot],
+    [loading, onNotify, saveConfig],
   );
 
   const pickFilesFolder = useCallback(
     async (sessionSaved: boolean) => {
-      if (loading || !snapshot) return;
+      const latest = snapshotRef.current;
+      if (loading || !latest || pickingFolderRef.current) return;
       if (!sessionSaved) {
         onNotify?.(
           "info",
@@ -321,16 +357,21 @@ export function useSettings(options: UseSettingsOptions = {}) {
         );
         return;
       }
+      pickingFolderRef.current = true;
+      setPickingFolder(true);
       try {
-        const folder = await configService.pickDirectory(snapshot.config.files);
+        const folder = await configService.pickDirectory(latest.config.files);
         if (folder) {
           await applySharingPatch({ clipboard: true, files: folder }, sessionSaved);
         }
       } catch (err) {
         onNotify?.("error", "无法打开目录选择器", extractErrorMessage(err));
+      } finally {
+        pickingFolderRef.current = false;
+        setPickingFolder(false);
       }
     },
-    [applySharingPatch, loading, onNotify, snapshot],
+    [applySharingPatch, loading, onNotify],
   );
 
   return {
@@ -338,11 +379,13 @@ export function useSettings(options: UseSettingsOptions = {}) {
     draft,
     loading,
     saving,
+    pickingFolder,
     togglingAutostart,
     sharingShutdownUnconfirmed,
     error,
     reload,
     syncDaemonStatus,
+    markSharingShutdownUnconfirmed,
     updateDraft,
     resetDraft,
     save,

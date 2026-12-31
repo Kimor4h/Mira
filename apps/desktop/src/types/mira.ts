@@ -35,6 +35,17 @@ export interface SyncActivityDto {
   unix_secs: number;
 }
 
+export interface SyncActivityEventDto extends SyncActivityDto {
+  pid?: number | null;
+}
+
+export interface TrayFeedbackDto {
+  tone: "success" | "error" | "info";
+  title: string;
+  detail: string;
+  sharing_shutdown_unconfirmed: boolean;
+}
+
 export interface DaemonSnapshot {
   pid: number | null;
   state: DaemonPhase;

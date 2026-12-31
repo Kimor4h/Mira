@@ -272,7 +272,7 @@ fn cancelable_sign_in_prestarts_long_poll_before_show_and_reuses_it() {
         &cancel,
         |url, duration| {
             assert_eq!(url, "https://account.xiaomi.com/qr?example=1");
-            assert_eq!(duration, MAX_AGE);
+            assert!(duration <= MAX_AGE && duration > MAX_AGE - Duration::from_secs(1));
             events_for_show.lock().unwrap().push("show");
             // Complete the already in-flight long-poll right after QR is displayed.
             poll_tx_for_show
@@ -412,6 +412,93 @@ fn cancelable_sign_in_fails_fast_if_initial_long_poll_errors_before_show() {
     )
     .unwrap_err();
     assert_eq!(err.to_string(), "network down");
+}
+
+#[test]
+fn fast_transient_poll_statuses_back_off_instead_of_spinning() {
+    for status in [204u16, 408, 504] {
+        let fast_reply = Ok(Reply {
+            status,
+            body: vec![],
+            token: None,
+        });
+        assert_eq!(
+            poll_backoff(&fast_reply, Duration::from_millis(50)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            poll_backoff(&fast_reply, Duration::from_secs(2)),
+            Duration::ZERO
+        );
+    }
+    let timeout_err: io::Result<Reply> = Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+    assert_eq!(
+        poll_backoff(&timeout_err, Duration::from_millis(500)),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        poll_backoff(&timeout_err, Duration::from_secs(2)),
+        Duration::ZERO
+    );
+
+    // End-to-end check: fast 504 in sign_in backs off instead of tight-looping.
+    let store = vault();
+    let cancel = AtomicBool::new(false);
+    let mut sync_polls = 0usize;
+    let err = sign_in(
+        &store,
+        Duration::from_millis(120),
+        DEFAULT_POLL_SLICE,
+        &cancel,
+        |_, _| Ok(()),
+        &mut |url, _, _| {
+            if url == START {
+                Ok(start())
+            } else {
+                sync_polls += 1;
+                Ok(Reply {
+                    status: 504,
+                    body: vec![],
+                    token: None,
+                })
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), EXPIRED);
+    assert_eq!(sync_polls, 1);
+
+    // End-to-end check: fast 408/204 in sign_in_cancelable backs off instead of spawning a storm.
+    let mut async_polls = 0usize;
+    let err = sign_in_cancelable(
+        &store,
+        Duration::from_millis(120),
+        DEFAULT_POLL_SLICE,
+        Duration::from_millis(20),
+        &cancel,
+        |_, left| {
+            assert!(left <= Duration::from_millis(120));
+            Ok(())
+        },
+        &mut |url, _, _| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            if url == START {
+                tx.send(Ok(start())).unwrap();
+            } else {
+                async_polls += 1;
+                tx.send(Ok(Reply {
+                    status: if async_polls == 1 { 408 } else { 204 },
+                    body: vec![],
+                    token: None,
+                }))
+                .unwrap();
+            }
+            Ok(rx)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), EXPIRED);
+    assert_eq!(async_polls, 1);
 }
 
 #[test]

@@ -4,6 +4,7 @@ use crate::{
     dto::{AccountOverviewDto, LoginProgressEvent, LoginProgressPayload, QrMatrixDto},
     error::{CommandError, CommandResult},
     state::AppState,
+    tray,
 };
 use mira::{
     account::{
@@ -200,22 +201,28 @@ fn run_login_flow(app: &AppHandle, attempt_id: u64, cancel: &AtomicBool, auto_st
 
     emit_if_current(app, attempt_id, LoginProgressEvent::StartingDaemon);
     match daemon_exe::resolve().and_then(|exe| control::start_with(&exe)) {
-        Ok(_) => emit_if_current(
-            app,
-            attempt_id,
-            LoginProgressEvent::Completed {
-                daemon_started: true,
-                warning: None,
-            },
-        ),
-        Err(error) => emit_if_current(
-            app,
-            attempt_id,
-            LoginProgressEvent::Completed {
-                daemon_started: false,
-                warning: Some(format!("账号与证书已就绪，但后台自动启动未成功：{error}")),
-            },
-        ),
+        Ok(_) => {
+            tray::refresh_now(app);
+            emit_if_current(
+                app,
+                attempt_id,
+                LoginProgressEvent::Completed {
+                    daemon_started: true,
+                    warning: None,
+                },
+            );
+        }
+        Err(error) => {
+            tray::refresh_now(app);
+            emit_if_current(
+                app,
+                attempt_id,
+                LoginProgressEvent::Completed {
+                    daemon_started: false,
+                    warning: Some(format!("账号与证书已就绪，但后台自动启动未成功：{error}")),
+                },
+            );
+        }
     }
 }
 
@@ -226,8 +233,9 @@ pub fn qr_login_cancel(state: State<'_, AppState>) -> CommandResult<bool> {
 
 #[tauri::command]
 pub async fn account_logout(app: AppHandle) -> CommandResult<()> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if !app
+    let handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        if !handle
             .state::<AppState>()
             .cancel_and_wait_login_idle(Duration::from_secs(6))
         {
@@ -243,7 +251,9 @@ pub async fn account_logout(app: AppHandle) -> CommandResult<()> {
         Ok(())
     })
     .await
-    .map_err(|_| CommandError::new("internal", "退出登录任务中断"))?
+    .map_err(|_| CommandError::new("internal", "退出登录任务中断"))?;
+    tray::refresh_now(&app);
+    result
 }
 
 #[cfg(test)]

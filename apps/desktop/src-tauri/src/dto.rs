@@ -30,6 +30,21 @@ pub struct SyncActivityDto {
     pub unix_secs: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncActivityEventDto {
+    pub pid: Option<u32>,
+    #[serde(flatten)]
+    pub activity: SyncActivityDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrayFeedbackDto {
+    pub tone: &'static str,
+    pub title: String,
+    pub detail: String,
+    pub sharing_shutdown_unconfirmed: bool,
+}
+
 impl From<SyncActivity> for SyncActivityDto {
     fn from(activity: SyncActivity) -> Self {
         Self {

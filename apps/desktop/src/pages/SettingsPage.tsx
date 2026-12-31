@@ -36,8 +36,10 @@ import {
 interface SettingsPageProps {
   snapshot: SettingsSnapshotDto | null;
   draft: ConfigDto;
+  sessionSaved: boolean;
   loading: boolean;
   saving: boolean;
+  pickingFolder: boolean;
   togglingAutostart: boolean;
   error: string | null;
   knownDevices: DeviceDto[];
@@ -50,6 +52,11 @@ interface SettingsPageProps {
   onSave: (mode: SaveMode, restartDaemon: boolean) => Promise<boolean>;
   onApplySharingPatch: (
     patch: Partial<Pick<ConfigDto, "clipboard" | "long_text" | "images" | "files">>,
+  ) => void;
+  onNotify: (
+    tone: "success" | "error" | "info",
+    title: string,
+    detail?: string,
   ) => void;
   onToggleAutostart: (enabled: boolean) => void;
   onToggleMinimizeToTray: (enabled: boolean) => void;
@@ -80,11 +87,18 @@ function folderDisplayName(path: string | null): string {
   return parts[parts.length - 1] ?? path;
 }
 
+function normalizeTargetName(value: string | null): string | null {
+  const trimmed = value?.trim() ?? "";
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export function SettingsPage({
   snapshot,
   draft,
+  sessionSaved,
   loading,
   saving,
+  pickingFolder,
   togglingAutostart,
   error,
   knownDevices,
@@ -96,6 +110,7 @@ export function SettingsPage({
   onResetDraft,
   onSave,
   onApplySharingPatch,
+  onNotify,
   onToggleAutostart,
   onToggleMinimizeToTray,
   onToggleNotifications,
@@ -126,6 +141,14 @@ export function SettingsPage({
     return !snapshot.sharing_authorized || !sameSharingScope(draft, snapshot.config);
   }, [draft, snapshot]);
 
+  const hasUnsavedTargetChange = useMemo(() => {
+    if (!snapshot) return false;
+    return (
+      normalizeTargetName(draft.name) !==
+      normalizeTargetName(snapshot.config.name)
+    );
+  }, [draft.name, snapshot]);
+
   const handleModeChange = (mode: TargetMode) => {
     if (mode === "auto") {
       onUpdateDraft({ name: null });
@@ -137,7 +160,46 @@ export function SettingsPage({
   };
 
   const handlePrimarySave = async () => {
+    if (needsAuthorization && !sessionSaved) {
+      onNotify(
+        "info",
+        "请先登录小米账号",
+        "完成扫码登录后即可启用剪贴板与文件共享。",
+      );
+      return;
+    }
     await onSave(needsAuthorization ? "explicit_consent" : "save_only", true);
+  };
+
+  const guardTargetBeforeEnable = (enabling: boolean): boolean => {
+    if (!enabling || !hasUnsavedTargetChange) return true;
+    onNotify(
+      "info",
+      "请先保存目标设备变更",
+      "你已修改连接目标设备尚未保存，请先点击底部「保存」确认目标范围后再开启共享。",
+    );
+    return false;
+  };
+
+  const handleSharingPatch = (
+    patch: Partial<Pick<ConfigDto, "clipboard" | "long_text" | "images" | "files">>,
+  ) => {
+    const enabling =
+      patch.clipboard === true ||
+      patch.long_text === true ||
+      patch.images === true ||
+      (patch.files !== undefined && patch.files !== null);
+    if (!guardTargetBeforeEnable(enabling)) {
+      return;
+    }
+    onApplySharingPatch(patch);
+  };
+
+  const handlePickFilesFolder = () => {
+    if (!guardTargetBeforeEnable(true)) {
+      return;
+    }
+    onPickFilesFolder();
   };
 
   const sharingDisabled = saving || loading || snapshot === null;
@@ -223,6 +285,12 @@ export function SettingsPage({
           action={<StatusBadge label={sharingBadge.label} tone={sharingBadge.tone} />}
         />
 
+        {hasUnsavedTargetChange && (
+          <div className="mb-2 rounded-xl border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+            目标设备变更尚未保存；开启或扩展共享前请先点击底部「保存」确认生效范围。
+          </div>
+        )}
+
         <div className="grid grid-cols-2 gap-2">
           {/* Short text */}
           <div className="mira-surface-subtle flex flex-col justify-between gap-2 rounded-xl p-2.5">
@@ -232,7 +300,7 @@ export function SettingsPage({
               </div>
               <InkSwitch
                 checked={savedSharing.clipboard}
-                onChange={(clipboard) => onApplySharingPatch({ clipboard })}
+                onChange={(clipboard) => handleSharingPatch({ clipboard })}
                 disabled={sharingDisabled}
                 label="启用短文本剪贴板双向同步"
               />
@@ -256,7 +324,7 @@ export function SettingsPage({
               <InkSwitch
                 checked={savedSharing.long_text}
                 onChange={(long_text) =>
-                  onApplySharingPatch(
+                  handleSharingPatch(
                     long_text
                       ? { clipboard: true, long_text: true }
                       : { long_text: false },
@@ -285,7 +353,7 @@ export function SettingsPage({
               <InkSwitch
                 checked={savedSharing.images}
                 onChange={(images) =>
-                  onApplySharingPatch(
+                  handleSharingPatch(
                     images
                       ? { clipboard: true, images: true }
                       : { images: false },
@@ -328,7 +396,7 @@ export function SettingsPage({
                       type="button"
                       title="关闭文件共享"
                       aria-label="关闭文件共享"
-                      onClick={() => onApplySharingPatch({ files: null })}
+                      onClick={() => handleSharingPatch({ files: null })}
                       disabled={sharingDisabled}
                       className="mira-pressable flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-[var(--mira-text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
                     >
@@ -338,11 +406,11 @@ export function SettingsPage({
                 )}
                 <button
                   type="button"
-                  onClick={onPickFilesFolder}
-                  disabled={sharingDisabled}
+                  onClick={handlePickFilesFolder}
+                  disabled={sharingDisabled || pickingFolder}
                   className="mira-pressable cursor-pointer rounded-lg border border-[var(--mira-border-strong)] bg-[var(--mira-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mira-text)] hover:border-blue-500/40 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {savedSharing.files ? "更换" : "选目录"}
+                  {pickingFolder ? "选择中" : savedSharing.files ? "更换" : "选目录"}
                 </button>
               </div>
             </div>
