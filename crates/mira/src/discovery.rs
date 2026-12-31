@@ -52,7 +52,11 @@ impl Report {
     pub fn hint(&self) -> &'static str {
         if !self.devices.is_empty() {
             if self.mdns_error {
-                "已通过 BLE 发现设备，但 mDNS 发现服务异常，请检查网卡和 UDP 5353 绑定。"
+                if self.ble_endpoints > 0 {
+                    "已通过 BLE 发现同网端点，mDNS 发现服务异常或状态查询失败，请检查网卡和 UDP 5353 绑定。"
+                } else {
+                    "已发现设备，mDNS 发现服务异常或状态查询失败，请检查网卡和 UDP 5353 绑定。"
+                }
             } else {
                 "局域网发现正常。"
             }
@@ -60,7 +64,7 @@ impl Report {
             "没有可用的非回环地址，请检查以太网或 Wi-Fi。"
         } else if self.ble_observed > 0 {
             if self.mdns_error {
-                "已收到 BLE 广播，尚未发现可用的同网端点；mDNS 发现服务异常，请检查网卡和 UDP 5353 绑定。"
+                "已收到 BLE 广播，尚未发现可用的同网端点。mDNS 发现服务异常或状态查询失败，请检查网卡和 UDP 5353 绑定。"
             } else {
                 "已收到 BLE 广播，尚未发现可用的同网端点。"
             }
@@ -141,6 +145,7 @@ impl Endpoint {
 
 enum Observation {
     Pending,
+    Hidden(DeviceId),
     Local,
     Invalid,
     NoEndpoint {
@@ -249,8 +254,10 @@ enum Target<'a> {
 #[derive(Default, Clone)]
 pub(crate) struct Signals {
     pub network_changed: bool,
+    pub mdns_unavailable: bool,
     pub ble_hint: bool,
     pub hidden_names: BTreeSet<DeviceId>,
+    pub names_incomplete: bool,
 }
 
 pub(crate) fn monitor(
@@ -263,6 +270,10 @@ pub(crate) fn monitor(
 
 const NETWORK_POLL: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(200);
+
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((1u64 << failures.min(5)).min(30))
+}
 
 struct Discovery {
     network: Network,
@@ -334,7 +345,10 @@ struct Mdns {
 }
 impl Mdns {
     fn start(daemon: ServiceDaemon) -> io::Result<Self> {
-        let events = daemon.browse(SERVICE).map_err(io::Error::other)?;
+        let events = daemon.browse(SERVICE).map_err(|err| {
+            let _ = daemon.shutdown();
+            io::Error::other(err)
+        })?;
         Ok(Self { daemon, events })
     }
 }
@@ -434,16 +448,11 @@ fn run_with<M: MdnsSource, B: BleSource>(
         return Ok((Report::default(), None));
     }
     let scanner = (driver.start_ble)();
-    let (mut mdns, mut mdns_err) = match (driver.start_mdns)() {
-        Ok(mdns) => (Some(mdns), None),
-        Err(err) => (None, Some(err)),
-    };
+    let mut mdns = (driver.start_mdns)();
     let mut discovery = Discovery::new(network, (driver.now)());
-    discovery.state.mdns_error = mdns_err.is_some();
     let ble_ever_available = browse_with(
         driver,
         &mut mdns,
-        &mut mdns_err,
         &mut discovery,
         scanner,
         timeout,
@@ -455,30 +464,21 @@ fn run_with<M: MdnsSource, B: BleSource>(
         return Ok((Report::default(), None));
     }
     let mut report = discovery.state.snapshot(discovery.network.count());
-    if let Some(active_mdns) = mdns.as_ref() {
-        match active_mdns.multicast_counts() {
-            Ok((ipv4, ipv6)) => {
-                report.mdns_ipv4 = ipv4;
-                report.mdns_ipv6 = ipv6;
-            }
-            Err(_) => {
-                report.mdns_error = true;
-            }
-        }
-    } else {
-        report.mdns_error = true;
-        if !ble_ever_available
-            && report.ble_observed == 0
-            && discovery.state.candidates().is_empty()
-        {
-            let detail = mdns_err
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "mDNS 服务不可用".into());
+    match mdns {
+        Err(detail) if !ble_ever_available => {
             return Err(io::Error::other(format!(
                 "mDNS 和 BLE 发现均不可用：{detail}"
             )));
         }
+        Err(_) => report.mdns_error = true,
+        Ok(active_mdns) => match active_mdns.multicast_counts() {
+            Ok((ipv4, ipv6)) => {
+                report.mdns_ipv4 = ipv4;
+                report.mdns_ipv6 = ipv6;
+            }
+            // A diagnostic timeout does not invalidate the live browse.
+            Err(_) => report.mdns_error = true,
+        },
     }
     let endpoint = match target {
         Some(Target::Named(name)) => discovery.state.named_peer(name)?,
@@ -490,8 +490,7 @@ fn run_with<M: MdnsSource, B: BleSource>(
 #[allow(clippy::too_many_arguments)]
 fn browse_with<M: MdnsSource, B: BleSource>(
     driver: &mut Driver<M, B>,
-    mdns: &mut Option<M>,
-    mdns_err: &mut Option<io::Error>,
+    mdns: &mut io::Result<M>,
     discovery: &mut Discovery,
     mut scanner: Option<B>,
     timeout: Duration,
@@ -502,38 +501,38 @@ fn browse_with<M: MdnsSource, B: BleSource>(
     let mut previous = Vec::new();
     let start = (driver.now)();
     let mut last_check = start;
+    let mut retry_at = start + retry_delay(0);
+    let mut retries = 0u32;
     let mut reported_epoch = discovery.network_epoch;
     let mut ble_ever_available = false;
     while !stopped() {
         let now = (driver.now)();
-        if now.saturating_duration_since(last_check) >= NETWORK_POLL {
+        let expired = now.saturating_duration_since(start) >= timeout;
+        if !expired && now.saturating_duration_since(last_check) >= NETWORK_POLL {
             last_check = now;
             if discovery.refresh((driver.network)()?, now) {
                 // Replacing both receivers fences late callbacks from the old network.
                 scanner = scanner.and_then(|_| (driver.start_ble)());
-                match (driver.start_mdns)() {
-                    Ok(next_mdns) => {
-                        *mdns = Some(next_mdns);
-                        *mdns_err = None;
-                        discovery.state.mdns_error = false;
-                    }
-                    Err(err) => {
-                        *mdns = None;
-                        *mdns_err = Some(err);
-                        discovery.state.mdns_error = true;
-                    }
-                }
+                retries = 0;
+                *mdns = (driver.start_mdns)();
+                retry_at = now + retry_delay(retries);
+            }
+        }
+        if !expired && mdns.is_err() && now >= retry_at {
+            *mdns = (driver.start_mdns)();
+            retries = retries.saturating_add(1);
+            retry_at = now + retry_delay(retries);
+            if mdns.is_ok() {
+                discovery.schedule = Schedule::new(now);
             }
         }
         let state = &mut discovery.state;
         state.expire(now);
-        let ble_state = scanner.as_ref().map(BleSource::state);
-        state.ble_available = ble_state == Some(ble::ScannerState::Running);
+        state.ble_available =
+            scanner.as_ref().map(BleSource::state) == Some(ble::ScannerState::Running);
         state.ble_extended = scanner.as_ref().and_then(BleSource::extended);
         state.ble_scan_mode = scanner.as_ref().and_then(BleSource::scan_mode);
-        if state.ble_available {
-            ble_ever_available = true;
-        }
+        ble_ever_available |= state.ble_available;
         let mut ble_hint = false;
         if let Some(active_scanner) = scanner.as_ref() {
             for (seen, fragments) in active_scanner.pending() {
@@ -542,31 +541,12 @@ fn browse_with<M: MdnsSource, B: BleSource>(
                 }
             }
         }
-        if discovery.state.ble_observed() > 0 {
-            ble_ever_available = true;
-        }
+        ble_ever_available |= discovery.state.ble_observed() > 0;
         if let Some(emit) = callback.as_deref_mut() {
             discovery.state.notify_if_changed(&mut previous, emit)?;
         }
-        let ble_failed = match ble_state {
-            None => true,
-            Some(ble::ScannerState::Exited) => !ble_ever_available,
-            Some(ble::ScannerState::Starting | ble::ScannerState::Running) => false,
-        };
-        if mdns.is_none()
-            && ble_failed
-            && discovery.state.candidates().is_empty()
-            && discovery.state.ble_observed() == 0
-        {
-            let detail = mdns_err
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "mDNS 服务不可用".into());
-            return Err(io::Error::other(format!(
-                "mDNS 和 BLE 发现均不可用：{detail}"
-            )));
-        }
-        if now.saturating_duration_since(start) >= timeout {
+        // Even a permanently stopped scanner may be paired with a recoverable mDNS failure.
+        if expired {
             break;
         }
         if let Some(Target::All(update)) = target.as_deref_mut()
@@ -574,8 +554,10 @@ fn browse_with<M: MdnsSource, B: BleSource>(
                 discovery.state.candidates(),
                 Signals {
                     network_changed: discovery.network_epoch != reported_epoch,
+                    mdns_unavailable: mdns.is_err(),
                     ble_hint,
                     hidden_names: discovery.state.hidden_names(),
+                    names_incomplete: discovery.state.names_incomplete,
                 },
             )?
         {
@@ -584,34 +566,43 @@ fn browse_with<M: MdnsSource, B: BleSource>(
         reported_epoch = discovery.network_epoch;
         let now = (driver.now)();
         let remaining = timeout.saturating_sub(now.saturating_duration_since(start));
-        if let Some(active_mdns) = mdns.as_mut() {
-            let wait = discovery.schedule.wait(now);
-            if wait.is_zero() {
-                match active_mdns.rebrowse(&mut discovery.state, &discovery.network.local) {
-                    Ok(()) => {
-                        discovery.schedule.queried(now);
-                        continue;
-                    }
-                    Err(err) => {
-                        *mdns = None;
-                        *mdns_err = Some(err);
-                        discovery.state.mdns_error = true;
-                        continue;
-                    }
+        if remaining.is_zero() || stopped() {
+            break;
+        }
+        let Ok(active_mdns) = mdns.as_mut() else {
+            (driver.sleep)(
+                remaining
+                    .min(TICK)
+                    .min(retry_at.saturating_duration_since(now)),
+            );
+            continue;
+        };
+        let wait = discovery.schedule.wait(now);
+        let failure = if wait.is_zero() {
+            match active_mdns.rebrowse(&mut discovery.state, &discovery.network.local) {
+                Ok(()) => {
+                    // A successful refresh proves the replacement survived startup.
+                    retries = 0;
+                    discovery.schedule.queried(now);
+                    continue;
                 }
-            }
-            match active_mdns.recv_timeout(remaining.min(wait).min(TICK)) {
-                Ok(ServiceEvent::SearchStopped(_)) | Err(RecvTimeoutError::Disconnected) => {
-                    *mdns = None;
-                    *mdns_err = Some(io::Error::other("mDNS 发现服务提前停止"));
-                    discovery.state.mdns_error = true;
-                }
-                Ok(event) => discovery.state.observe(event, &discovery.network.local),
-                Err(RecvTimeoutError::Timeout) => (),
+                Err(err) => err,
             }
         } else {
-            (driver.sleep)(remaining.min(TICK));
-        }
+            match active_mdns.recv_timeout(remaining.min(wait).min(TICK)) {
+                Ok(ServiceEvent::SearchStopped(_)) | Err(RecvTimeoutError::Disconnected) => {
+                    io::Error::other("mDNS 发现服务提前停止")
+                }
+                Ok(event) => {
+                    discovery.state.observe(event, &discovery.network.local);
+                    continue;
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
+        };
+        *mdns = Err(failure);
+        discovery.state.invalidate_mdns();
+        retry_at = (driver.now)() + retry_delay(retries);
     }
     Ok(ble_ever_available)
 }
@@ -633,12 +624,10 @@ fn browse(
         start_ble: Box::new(|| Some(ble::BleScanner::start())),
         sleep: Box::new(std::thread::sleep),
     };
-    let mut slot = Some(mdns);
-    let mut err = None;
+    let mut slot = Ok(mdns);
     browse_with(
         &mut driver,
         &mut slot,
-        &mut err,
         discovery,
         scanner,
         timeout,

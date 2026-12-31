@@ -85,14 +85,15 @@ fn run_watcher(
     });
     let token = watcher.Received(&handler)?;
     let mut stopped_by_caller = false;
-    let mut was_running = false;
+    let mut runtime = None;
     if !stop.is_stopped() {
         if watcher.Start().is_ok() {
             let started_at = Instant::now();
+            let mut running_since = None;
             loop {
                 match watcher.Status() {
                     Ok(Status::Started) => {
-                        was_running = true;
+                        running_since.get_or_insert_with(Instant::now);
                         handles.mark_running(Some(mode));
                     }
                     Ok(Status::Created) if started_at.elapsed() < Duration::from_secs(2) => {}
@@ -103,18 +104,21 @@ fn run_watcher(
                     break;
                 }
             }
+            runtime = running_since.map(|start| start.elapsed());
             let _ = watcher.Stop();
         }
     } else {
         stopped_by_caller = true;
     }
     attempt_alive.store(false, Ordering::Release);
-    handles.mark_exited();
+    handles.set_state(ScannerState::Waiting);
     let _ = watcher.RemoveReceived(token);
     Ok(if stopped_by_caller {
-        ModeAttemptOutcome::StoppedByCaller { was_running }
+        ModeAttemptOutcome::StoppedByCaller
+    } else if let Some(duration) = runtime {
+        ModeAttemptOutcome::Ended(duration)
     } else {
-        ModeAttemptOutcome::Ended { was_running }
+        ModeAttemptOutcome::Failed
     })
 }
 
@@ -123,19 +127,16 @@ fn supports_extended_advertising() -> Option<bool> {
     adapter.IsExtendedAdvertisingSupported().ok()
 }
 
-pub(super) fn scan(
-    tx: &mpsc::SyncSender<Packet>,
-    handles: &ScanHandles,
-    stop: &StopSignal,
-) -> ScanOutcome {
-    let ext_support = supports_extended_advertising();
-    run_extended_with_fallback(
-        ext_support,
-        handles,
-        || stop.is_stopped(),
-        |mode| match run_watcher(tx, handles, stop, mode) {
-            Ok(outcome) => outcome,
-            Err(_) => ModeAttemptOutcome::Failed,
-        },
-    )
+pub(super) fn scanner()
+-> impl FnMut(&mpsc::SyncSender<Packet>, &ScanHandles, &StopSignal) -> ScanOutcome {
+    let mut short_runs = 0;
+    move |tx, handles, stop| {
+        run_extended_with_fallback(
+            &mut short_runs,
+            supports_extended_advertising(),
+            handles,
+            || stop.is_stopped(),
+            |mode| run_watcher(tx, handles, stop, mode).unwrap_or(ModeAttemptOutcome::Failed),
+        )
+    }
 }

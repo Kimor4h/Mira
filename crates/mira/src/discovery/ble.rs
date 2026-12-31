@@ -20,10 +20,13 @@ mod backend;
 
 type Packet = (Instant, Fragments);
 const QUEUE: usize = 64;
+#[cfg(any(windows, target_os = "linux", test))]
+const STABLE_SCAN: Duration = Duration::from_secs(2);
 
 const STATE_STARTING: u8 = 0;
 const STATE_RUNNING: u8 = 1;
 const STATE_EXITED: u8 = 2;
+const STATE_WAITING: u8 = 3;
 
 const EXTENDED_UNKNOWN: u8 = 0;
 const EXTENDED_UNSUPPORTED: u8 = 1;
@@ -32,8 +35,6 @@ const EXTENDED_SUPPORTED: u8 = 2;
 const MODE_NONE: u8 = 0;
 const MODE_EXTENDED: u8 = 1;
 const MODE_LEGACY: u8 = 2;
-
-const MAX_RETRY_SECS: u64 = 30;
 
 /// Active runtime BLE scan mode, tracked separately from hardware capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +48,7 @@ pub enum BleScanMode {
 pub(super) enum ScannerState {
     Starting,
     Running,
+    Waiting,
     Exited,
 }
 
@@ -57,15 +59,15 @@ pub(super) enum ScanOutcome {
     #[cfg(any(target_os = "linux", test))]
     RetryNow,
     Exited {
-        was_running: bool,
+        reset_backoff: bool,
     },
 }
 
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ModeAttemptOutcome {
-    StoppedByCaller { was_running: bool },
-    Ended { was_running: bool },
+    StoppedByCaller,
+    Ended(Duration),
     Failed,
 }
 
@@ -113,6 +115,7 @@ impl ScanHandles {
         match self.state.load(Ordering::Acquire) {
             STATE_STARTING => ScannerState::Starting,
             STATE_RUNNING => ScannerState::Running,
+            STATE_WAITING => ScannerState::Waiting,
             _ => ScannerState::Exited,
         }
     }
@@ -141,6 +144,7 @@ impl ScanHandles {
         let encoded = match state {
             ScannerState::Starting => STATE_STARTING,
             ScannerState::Running => STATE_RUNNING,
+            ScannerState::Waiting => STATE_WAITING,
             ScannerState::Exited => STATE_EXITED,
         };
         self.state.store(encoded, Ordering::Release);
@@ -166,12 +170,6 @@ impl ScanHandles {
         self.scan_mode.store(encoded_mode, Ordering::Release);
         self.state.store(STATE_RUNNING, Ordering::Release);
     }
-
-    #[cfg(any(windows, target_os = "linux", test))]
-    pub(super) fn mark_exited(&self) {
-        self.scan_mode.store(MODE_NONE, Ordering::Release);
-        self.state.store(STATE_EXITED, Ordering::Release);
-    }
 }
 
 pub(super) struct BleScanner {
@@ -185,7 +183,11 @@ impl BleScanner {
     pub(super) fn start() -> Self {
         #[cfg(any(windows, target_os = "linux"))]
         {
-            Self::start_with_supervisor(backend::scan, |delay, stop| !stop.wait_timeout(delay))
+            #[cfg(windows)]
+            let scan = backend::scanner();
+            #[cfg(target_os = "linux")]
+            let scan = backend::scan;
+            Self::start_with_supervisor(scan, |delay, stop| !stop.wait_timeout(delay))
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -225,7 +227,7 @@ impl BleScanner {
             })
             .is_err()
         {
-            handles.mark_exited();
+            handles.set_state(ScannerState::Exited);
         }
         Self {
             packets,
@@ -266,13 +268,6 @@ impl Drop for BleScanner {
 }
 
 #[cfg(any(windows, target_os = "linux", test))]
-fn next_retry_delay(failures: u32) -> Duration {
-    let shift = failures.min(5);
-    let secs = (1u64 << shift).min(MAX_RETRY_SECS);
-    Duration::from_secs(secs)
-}
-
-#[cfg(any(windows, target_os = "linux", test))]
 fn supervise<F, W>(
     sender: mpsc::SyncSender<Packet>,
     handles: ScanHandles,
@@ -284,25 +279,21 @@ fn supervise<F, W>(
     W: FnMut(Duration, &StopSignal) -> bool,
 {
     let mut consecutive_failures = 0u32;
-    loop {
-        if stop.is_stopped() {
-            handles.mark_exited();
-            break;
-        }
+    while !stop.is_stopped() {
         handles.set_state(ScannerState::Starting);
         let outcome = scan_once(&sender, &handles, &stop);
-        handles.mark_exited();
+        handles.set_state(ScannerState::Waiting);
         match outcome {
             ScanOutcome::StoppedByCaller => break,
             #[cfg(any(target_os = "linux", test))]
             ScanOutcome::RetryNow => {
                 consecutive_failures = 0;
             }
-            ScanOutcome::Exited { was_running } => {
-                if was_running {
+            ScanOutcome::Exited { reset_backoff } => {
+                if reset_backoff {
                     consecutive_failures = 0;
                 }
-                let delay = next_retry_delay(consecutive_failures);
+                let delay = super::retry_delay(consecutive_failures);
                 consecutive_failures = consecutive_failures.saturating_add(1).min(6);
                 if !wait_retry(delay, &stop) {
                     break;
@@ -310,10 +301,12 @@ fn supervise<F, W>(
             }
         }
     }
+    handles.set_state(ScannerState::Exited);
 }
 
 #[cfg(any(windows, test))]
 pub(super) fn run_extended_with_fallback(
+    short_runs: &mut u8,
     ext_support: Option<bool>,
     handles: &ScanHandles,
     is_stopped: impl Fn() -> bool,
@@ -322,40 +315,48 @@ pub(super) fn run_extended_with_fallback(
     // Hardware capability comes exclusively from the adapter capability query
     // and is never overwritten by transient runtime watcher failures.
     handles.set_extended_capability(ext_support);
-    if ext_support == Some(false) {
-        return match run_mode(BleScanMode::Legacy) {
-            ModeAttemptOutcome::StoppedByCaller { .. } => ScanOutcome::StoppedByCaller,
-            ModeAttemptOutcome::Ended { was_running } => ScanOutcome::Exited { was_running },
-            ModeAttemptOutcome::Failed => ScanOutcome::Exited { was_running: false },
-        };
+    if is_stopped() {
+        return ScanOutcome::StoppedByCaller;
     }
-
-    match run_mode(BleScanMode::Extended) {
-        ModeAttemptOutcome::StoppedByCaller { .. } => ScanOutcome::StoppedByCaller,
-        ModeAttemptOutcome::Ended { was_running: true } => {
-            // Extended scanning actually started and ran before being interrupted
-            // (e.g. Bluetooth toggled off or adapter reset). Never misreport hardware
-            // capability or silently downgrade; let the supervisor retry extended mode.
-            ScanOutcome::Exited { was_running: true }
-        }
-        ModeAttemptOutcome::Ended { was_running: false } | ModeAttemptOutcome::Failed => {
-            if is_stopped() {
-                return ScanOutcome::StoppedByCaller;
+    if ext_support != Some(false) {
+        match run_mode(BleScanMode::Extended) {
+            ModeAttemptOutcome::StoppedByCaller => return ScanOutcome::StoppedByCaller,
+            ModeAttemptOutcome::Ended(runtime) if runtime >= STABLE_SCAN => {
+                *short_runs = 0;
+                return ScanOutcome::Exited {
+                    reset_backoff: true,
+                };
             }
-            // Extended watcher could not start; fall back to legacy scanning while
-            // preserving the queried hardware capability (Some(true) or None).
-            match run_mode(BleScanMode::Legacy) {
-                ModeAttemptOutcome::StoppedByCaller { .. } => ScanOutcome::StoppedByCaller,
-                ModeAttemptOutcome::Ended { was_running } => ScanOutcome::Exited { was_running },
-                ModeAttemptOutcome::Failed => ScanOutcome::Exited { was_running: false },
+            ModeAttemptOutcome::Ended(_) => {
+                // Retry a single interruption. Repeated brief starts are not recovery.
+                *short_runs += 1;
+                if *short_runs < 2 {
+                    return ScanOutcome::Exited {
+                        reset_backoff: false,
+                    };
+                }
             }
+            ModeAttemptOutcome::Failed => {}
         }
+    }
+    *short_runs = 0;
+    if is_stopped() {
+        return ScanOutcome::StoppedByCaller;
+    }
+    match run_mode(BleScanMode::Legacy) {
+        ModeAttemptOutcome::StoppedByCaller => ScanOutcome::StoppedByCaller,
+        ModeAttemptOutcome::Ended(runtime) => ScanOutcome::Exited {
+            reset_backoff: runtime >= STABLE_SCAN,
+        },
+        ModeAttemptOutcome::Failed => ScanOutcome::Exited {
+            reset_backoff: false,
+        },
     }
 }
 
 #[cfg(any(windows, target_os = "linux", test))]
 pub(super) fn submit(tx: &mpsc::SyncSender<Packet>, data: Fragments) {
-    if !data.service.is_empty() || !data.manufacturer.is_empty() {
+    if !data.service.is_empty() {
         let _ = tx.try_send((Instant::now(), data));
     }
 }
@@ -374,6 +375,16 @@ mod tests {
     }
 
     #[test]
+    fn isolated_continuations_do_not_fill_the_scan_queue() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut isolated = Fragments::default();
+        isolated.add_manufacturer(COMPANY, &[7, 0x12, 0x12, 192, 168, 1, 8, 0x12, 0x34]);
+        submit(&tx, isolated);
+        submit(&tx, sample_fragments());
+        assert_eq!(rx.try_recv().unwrap().1.decode().unwrap().id, [1, 2, 3, 4]);
+    }
+
+    #[test]
     fn extended_fallback_preserves_hardware_capability_across_all_scenarios() {
         // 1. Hardware explicitly supports extended, extended watcher transiently fails -> falls back
         // to legacy runtime mode while preserving Some(true) hardware capability.
@@ -382,6 +393,7 @@ mod tests {
         let mut legacy_seen_cap = None;
         let mut legacy_seen_mode = None;
         let outcome = run_extended_with_fallback(
+            &mut 0,
             Some(true),
             &handles,
             || false,
@@ -393,7 +405,7 @@ mod tests {
                         handles.mark_running(Some(BleScanMode::Legacy));
                         legacy_seen_cap = handles.extended();
                         legacy_seen_mode = handles.scan_mode();
-                        ModeAttemptOutcome::Ended { was_running: true }
+                        ModeAttemptOutcome::Ended(Duration::from_secs(10))
                     }
                 }
             },
@@ -402,19 +414,25 @@ mod tests {
         assert_eq!(legacy_seen_cap, Some(true));
         assert_eq!(legacy_seen_mode, Some(BleScanMode::Legacy));
         assert_eq!(handles.extended(), Some(true));
-        assert_eq!(outcome, ScanOutcome::Exited { was_running: true });
+        assert_eq!(
+            outcome,
+            ScanOutcome::Exited {
+                reset_backoff: true
+            }
+        );
 
         // 2. Hardware explicitly does NOT support extended -> runs legacy directly, capability Some(false).
         let handles = ScanHandles::new(STATE_STARTING);
         let mut modes = Vec::new();
         let outcome = run_extended_with_fallback(
+            &mut 0,
             Some(false),
             &handles,
             || false,
             |mode| {
                 modes.push(mode);
                 handles.mark_running(Some(mode));
-                ModeAttemptOutcome::StoppedByCaller { was_running: true }
+                ModeAttemptOutcome::StoppedByCaller
             },
         );
         assert_eq!(modes, [BleScanMode::Legacy]);
@@ -428,17 +446,18 @@ mod tests {
         let mut modes = Vec::new();
         let mut legacy_cap = Some(false);
         let outcome = run_extended_with_fallback(
+            &mut 0,
             None,
             &handles,
             || false,
             |mode| {
                 modes.push(mode);
                 match mode {
-                    BleScanMode::Extended => ModeAttemptOutcome::Ended { was_running: false },
+                    BleScanMode::Extended => ModeAttemptOutcome::Failed,
                     BleScanMode::Legacy => {
                         handles.mark_running(Some(BleScanMode::Legacy));
                         legacy_cap = handles.extended();
-                        ModeAttemptOutcome::StoppedByCaller { was_running: true }
+                        ModeAttemptOutcome::StoppedByCaller
                     }
                 }
             },
@@ -450,38 +469,102 @@ mod tests {
         assert_eq!(outcome, ScanOutcome::StoppedByCaller);
 
         // 4. Extended scanning started normally, then unexpectedly interrupted -> does NOT downgrade
-        // or overwrite capability; returns Exited { was_running: true } for recovery retry.
+        // or overwrite capability; returns Exited { reset_backoff: true } for recovery retry.
         let handles = ScanHandles::new(STATE_STARTING);
         let mut modes = Vec::new();
         let outcome = run_extended_with_fallback(
+            &mut 0,
             Some(true),
             &handles,
             || false,
             |mode| {
                 modes.push(mode);
                 handles.mark_running(Some(mode));
-                ModeAttemptOutcome::Ended { was_running: true }
+                ModeAttemptOutcome::Ended(Duration::from_secs(10))
             },
         );
         assert_eq!(modes, [BleScanMode::Extended]);
         assert_eq!(handles.extended(), Some(true));
-        assert_eq!(outcome, ScanOutcome::Exited { was_running: true });
+        assert_eq!(
+            outcome,
+            ScanOutcome::Exited {
+                reset_backoff: true
+            }
+        );
 
         // 5. Caller actively stops during extended scan -> returns StoppedByCaller without legacy fallback.
         let handles = ScanHandles::new(STATE_STARTING);
         let mut modes = Vec::new();
         let outcome = run_extended_with_fallback(
+            &mut 0,
             Some(true),
             &handles,
-            || true,
+            || false,
             |mode| {
                 modes.push(mode);
-                ModeAttemptOutcome::StoppedByCaller { was_running: false }
+                ModeAttemptOutcome::StoppedByCaller
             },
         );
         assert_eq!(modes, [BleScanMode::Extended]);
         assert_eq!(handles.extended(), Some(true));
         assert_eq!(outcome, ScanOutcome::StoppedByCaller);
+    }
+
+    #[test]
+    fn short_extended_runs_fall_back_only_when_consecutive_and_stop_without_retry() {
+        let handles = ScanHandles::new(STATE_STARTING);
+        let mut short_runs = 0;
+        let mut modes = Vec::new();
+        for (index, millis) in [100, 2000, 100, 100].into_iter().enumerate() {
+            let outcome = run_extended_with_fallback(
+                &mut short_runs,
+                Some(true),
+                &handles,
+                || false,
+                |mode| {
+                    modes.push(mode);
+                    handles.mark_running(Some(mode));
+                    match mode {
+                        BleScanMode::Extended => {
+                            ModeAttemptOutcome::Ended(Duration::from_millis(millis))
+                        }
+                        BleScanMode::Legacy => ModeAttemptOutcome::StoppedByCaller,
+                    }
+                },
+            );
+            if index < 3 {
+                assert_eq!(
+                    outcome,
+                    ScanOutcome::Exited {
+                        reset_backoff: millis >= 2000
+                    }
+                );
+            } else {
+                assert_eq!(outcome, ScanOutcome::StoppedByCaller);
+            }
+        }
+        assert_eq!(
+            modes,
+            [
+                BleScanMode::Extended,
+                BleScanMode::Extended,
+                BleScanMode::Extended,
+                BleScanMode::Extended,
+                BleScanMode::Legacy
+            ]
+        );
+        assert_eq!(handles.extended(), Some(true));
+        assert_eq!(handles.scan_mode(), Some(BleScanMode::Legacy));
+        assert_eq!(
+            run_extended_with_fallback(
+                &mut short_runs,
+                Some(true),
+                &handles,
+                || true,
+                |_| panic!("unexpected restart after cancellation"),
+            ),
+            ScanOutcome::StoppedByCaller
+        );
     }
 
     #[test]
@@ -503,7 +586,9 @@ mod tests {
             move |tx, handles, stop| {
                 attempts_worker.fetch_add(1, Ordering::SeqCst);
                 if !bt_on_worker.load(Ordering::Acquire) {
-                    return ScanOutcome::Exited { was_running: false };
+                    return ScanOutcome::Exited {
+                        reset_backoff: false,
+                    };
                 }
                 handles.set_extended_capability(Some(true));
                 handles.mark_running(Some(BleScanMode::Extended));
@@ -520,9 +605,9 @@ mod tests {
             },
         );
 
-        // First attempt fails while BT is off -> scanner enters Exited state and waits on backoff.
+        // The worker is still alive during backoff.
         entered_retry.wait();
-        assert_eq!(scanner.state(), ScannerState::Exited);
+        assert_eq!(scanner.state(), ScannerState::Waiting);
         assert!(!scanner.available());
         bt_on.store(true, Ordering::Release);
         release_retry.wait();
@@ -551,12 +636,16 @@ mod tests {
                     // Running normally, then BT turns off.
                     handles.mark_running(Some(BleScanMode::Extended));
                     let _ = phase_tx.send(ScannerState::Running);
-                    ScanOutcome::Exited { was_running: true }
+                    ScanOutcome::Exited {
+                        reset_backoff: true,
+                    }
                 }
                 1 => {
                     // Transient backend error before recovery.
-                    let _ = phase_tx.send(ScannerState::Exited);
-                    ScanOutcome::Exited { was_running: false }
+                    let _ = phase_tx.send(ScannerState::Waiting);
+                    ScanOutcome::Exited {
+                        reset_backoff: false,
+                    }
                 }
                 2 => {
                     // Adapter power-on notification triggers immediate retry without extra backoff.
@@ -583,7 +672,7 @@ mod tests {
         );
         assert_eq!(
             phase_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            ScannerState::Exited
+            ScannerState::Waiting
         );
         assert_eq!(
             phase_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -591,7 +680,7 @@ mod tests {
         );
         assert!(scanner.available());
         assert_eq!(scanner.pending().count(), 1);
-        // After was_running=true backoff resets to 1s; next transient failure backs off to 2s.
+        // A stable scan resets backoff to 1s. The next transient failure waits 2s.
         assert_eq!(
             *delays.lock().unwrap(),
             [Duration::from_secs(1), Duration::from_secs(2)]
@@ -602,22 +691,25 @@ mod tests {
     fn scanner_applies_bounded_backoff_when_bluetooth_stays_unavailable() {
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let recorded_worker = Arc::clone(&recorded);
-        let (done_tx, done_rx) = mpsc::channel();
 
         let scanner = BleScanner::start_with_supervisor(
-            move |_, _, _| ScanOutcome::Exited { was_running: false },
+            move |_, _, _| ScanOutcome::Exited {
+                reset_backoff: false,
+            },
             move |delay, stop| {
                 let mut list = recorded_worker.lock().unwrap();
                 list.push(delay);
                 if list.len() >= 7 {
-                    let _ = done_tx.send(());
                     return false;
                 }
                 !stop.is_stopped()
             },
         );
 
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            scanner.packets.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
         assert_eq!(scanner.state(), ScannerState::Exited);
         assert!(!scanner.available());
         assert_eq!(
@@ -645,7 +737,9 @@ mod tests {
         let scanner = BleScanner::start_with_supervisor(
             move |tx, _, _| {
                 *late_sender_worker.lock().unwrap() = Some(tx.clone());
-                ScanOutcome::Exited { was_running: false }
+                ScanOutcome::Exited {
+                    reset_backoff: false,
+                }
             },
             move |delay, stop| {
                 in_wait_worker.wait();
@@ -659,7 +753,7 @@ mod tests {
         );
 
         in_wait.wait();
-        assert_eq!(scanner.state(), ScannerState::Exited);
+        assert_eq!(scanner.state(), ScannerState::Waiting);
         let start = Instant::now();
         drop(scanner);
         exited_rx.recv_timeout(Duration::from_secs(1)).unwrap();

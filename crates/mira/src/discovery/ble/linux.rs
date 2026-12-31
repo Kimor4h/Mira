@@ -5,7 +5,8 @@ use dbus::{
     blocking::{
         Connection,
         stdintf::org_freedesktop_dbus::{
-            ObjectManager, ObjectManagerInterfacesAdded, PropertiesPropertiesChanged,
+            ObjectManager, ObjectManagerInterfacesAdded, ObjectManagerInterfacesRemoved,
+            PropertiesPropertiesChanged,
         },
     },
     message::SignalArgs,
@@ -97,7 +98,7 @@ fn wait_for_powered_adapter(
     }) {
         return Ok(ScanOutcome::RetryNow);
     }
-    handles.mark_exited();
+    handles.set_state(ScannerState::Waiting);
     while !ready.load(Ordering::Acquire) {
         if stop.is_stopped() {
             return Ok(ScanOutcome::StoppedByCaller);
@@ -105,6 +106,20 @@ fn wait_for_powered_adapter(
         let _ = bus.process(Duration::from_millis(100))?;
     }
     Ok(ScanOutcome::RetryNow)
+}
+
+fn adapter_removed(event: &ObjectManagerInterfacesRemoved, path: &dbus::Path<'_>) -> bool {
+    event.object == *path
+        && event
+            .interfaces
+            .iter()
+            .any(|interface| interface == ADAPTER)
+}
+
+fn scan_exit(runtime: Duration, bus_failed: bool) -> ScanOutcome {
+    ScanOutcome::Exited {
+        reset_backoff: !bus_failed && runtime >= STABLE_SCAN,
+    }
 }
 
 fn scan_once(
@@ -149,8 +164,19 @@ fn scan_once(
             true
         },
     )?;
-    let powered = Arc::new(AtomicBool::new(true));
-    let running = Arc::clone(&powered);
+    let running = Arc::new(AtomicBool::new(true));
+    let removed_running = Arc::clone(&running);
+    let removed_path = path.clone();
+    bus.add_match(
+        ObjectManagerInterfacesRemoved::match_rule(None, None).with_sender(BLUEZ),
+        move |event: ObjectManagerInterfacesRemoved, _, _| {
+            if adapter_removed(&event, &removed_path) {
+                removed_running.store(false, Ordering::Release);
+            }
+            true
+        },
+    )?;
+    let changed_running = Arc::clone(&running);
     let adapter_path = path.clone();
     let changed_tx = tx.clone();
     bus.add_match(
@@ -166,7 +192,7 @@ fn scan_once(
                         arg::prop_cast::<bool>(&event.changed_properties, k) == Some(&false)
                     })
                 {
-                    running.store(false, Ordering::Release);
+                    changed_running.store(false, Ordering::Release);
                 }
             }
             true
@@ -181,24 +207,50 @@ fn scan_once(
         return Ok(ScanOutcome::StoppedByCaller);
     }
     let (): () = adapter.method_call(ADAPTER, "StartDiscovery", ())?;
+    let running_since = Instant::now();
     handles.mark_running(scan_mode);
-    let mut stopped_by_caller = false;
-    while powered.load(Ordering::Acquire) {
+    let outcome = loop {
         if stop.is_stopped() {
-            stopped_by_caller = true;
-            break;
+            break ScanOutcome::StoppedByCaller;
         }
-        if bus.process(Duration::from_millis(100)).is_err() {
-            break;
+        let bus_failed = bus.process(Duration::from_millis(100)).is_err();
+        if bus_failed || !running.load(Ordering::Acquire) {
+            break scan_exit(running_since.elapsed(), bus_failed);
         }
-    }
-    handles.mark_exited();
+    };
+    handles.set_state(ScannerState::Waiting);
     let _: Result<(), _> = adapter.method_call(ADAPTER, "StopDiscovery", ());
-    Ok(if stopped_by_caller {
-        ScanOutcome::StoppedByCaller
-    } else {
-        ScanOutcome::Exited { was_running: true }
-    })
+    Ok(outcome)
+}
+
+#[test]
+fn only_the_selected_adapter_removal_ends_discovery() {
+    let path = dbus::Path::new("/org/bluez/hci0").unwrap();
+    let mut event = ObjectManagerInterfacesRemoved {
+        object: dbus::Path::new("/org/bluez/hci1").unwrap(),
+        interfaces: vec![ADAPTER.into()],
+    };
+    assert!(!adapter_removed(&event, &path));
+    event.object = path.clone();
+    event.interfaces = vec![LE_ADV_MGR.into()];
+    assert!(!adapter_removed(&event, &path));
+    event.interfaces.push(ADAPTER.into());
+    assert!(adapter_removed(&event, &path));
+}
+
+#[test]
+fn only_stable_scans_without_bus_errors_reset_backoff() {
+    let retry = ScanOutcome::Exited {
+        reset_backoff: false,
+    };
+    assert_eq!(scan_exit(Duration::from_millis(1999), false), retry);
+    assert_eq!(scan_exit(Duration::from_secs(5), true), retry);
+    assert_eq!(
+        scan_exit(Duration::from_secs(2), false),
+        ScanOutcome::Exited {
+            reset_backoff: true
+        }
+    );
 }
 
 pub(super) fn scan(
@@ -209,11 +261,12 @@ pub(super) fn scan(
     match scan_once(tx, handles, stop) {
         Ok(outcome) => outcome,
         Err(_) => {
-            handles.mark_exited();
             if stop.is_stopped() {
                 ScanOutcome::StoppedByCaller
             } else {
-                ScanOutcome::Exited { was_running: false }
+                ScanOutcome::Exited {
+                    reset_backoff: false,
+                }
             }
         }
     }
