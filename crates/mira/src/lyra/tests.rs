@@ -154,6 +154,26 @@ enum PeerMode {
     AuthenticatedMainLogical,
     CleartextClipboardDuringFetch,
     PostHandshakeDeviceInfoMismatch,
+    MissingLogicalChannel,
+}
+
+pub(crate) fn run_fake_device_missing_channel(
+    kind: crate::discovery::PeerKind,
+    socket: UdpSocket,
+    phone_key: SigningKey,
+    phone_leaf: Vec<u8>,
+    client_verifying: VerifyingKey,
+    stop: mpsc::Receiver<()>,
+) -> anyhow::Result<()> {
+    run_fake_device_mode(
+        kind,
+        socket,
+        phone_key,
+        phone_leaf,
+        client_verifying,
+        stop,
+        PeerMode::MissingLogicalChannel,
+    )
 }
 
 pub(crate) fn run_fake_device(
@@ -298,15 +318,30 @@ fn run_fake_device_mode(
     );
 
     let accept_plain = [integer(1, 2), message(3, &integer(1, 0))].concat();
-    let accept_logical = [
-        integer(1, 101),
-        integer(2, 202),
-        integer(3, 303),
-        integer(4, 1),
-        message(5, &seal(&session_key, &accept_plain)?),
-    ]
-    .concat();
+    let accept_logical = if matches!(mode, PeerMode::MissingLogicalChannel) {
+        // Omit field 3 (logical channel ID) so LogicalChannel::from_logical fails.
+        [
+            integer(1, 101),
+            integer(2, 202),
+            integer(4, 1),
+            message(5, &seal(&session_key, &accept_plain)?),
+        ]
+        .concat()
+    } else {
+        [
+            integer(1, 101),
+            integer(2, 202),
+            integer(3, 303),
+            integer(4, 1),
+            message(5, &seal(&session_key, &accept_plain)?),
+        ]
+        .concat()
+    };
     transport.send(&frame(17, &message(2, &message(1, &accept_logical)))?)?;
+    if matches!(mode, PeerMode::MissingLogicalChannel) {
+        let _ = stop.recv_timeout(Duration::from_millis(500));
+        return Ok(());
+    }
     let heartbeat = [integer(2, 4), message(6, &integer(1, 1))].concat();
     match mode {
         PeerMode::PeriodicHeartbeats => {
@@ -477,7 +512,7 @@ fn run_fake_device_mode(
                 }
             }
         }
-        PeerMode::PostHandshakeDeviceInfoMismatch => {
+        PeerMode::PostHandshakeDeviceInfoMismatch | PeerMode::MissingLogicalChannel => {
             let wrong_kind: u8 = if kind.0 == 1 { 2 } else { 1 };
             let bad_info = integer(5, u64::from(wrong_kind));
             let bad_phys = [integer(2, 2), message(4, &message(2, &bad_info))].concat();

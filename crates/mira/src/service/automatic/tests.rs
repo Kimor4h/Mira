@@ -2351,3 +2351,308 @@ fn mdns_replacement_cancels_ble_gate_before_initial_send() {
     let (len, _) = new_sock.recv_from(&mut buf).unwrap();
     assert_eq!(&buf[..len], b"mdns-initial");
 }
+
+#[test]
+fn autoprobe_missing_logical_channel_does_not_claim_winner_and_allows_second_device() {
+    use crate::lyra::tests::run_fake_device_missing_channel;
+    let uid = "1234567";
+    let (ca, der) = test_ca();
+    let signer = SigningKey::from_slice(&[3; 32]).unwrap();
+    let verifying = *signer.verifying_key();
+    let creds = Credentials {
+        uid: uid.into(),
+        did: [1, 2, 3, 4],
+        leaf: test_leaf(&ca, "client", &signer),
+        signer,
+        anchor: Certificate::from_der(&der).unwrap(),
+    };
+
+    let make_peer = |seed: u8| {
+        let key = SigningKey::from_slice(&[seed; 32]).unwrap();
+        let did = URL_SAFE_NO_PAD.encode([seed; 4]);
+        let cn = format!("lyra.{}.{did}.1", test_owner(&did, uid));
+        let leaf = test_leaf(&ca, &cn, &key);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = sock.local_addr().unwrap();
+        (key, leaf, sock, addr)
+    };
+
+    let (key_a, leaf_a, sock_a, addr_a) = make_peer(11);
+    let (key_b, leaf_b, sock_b, addr_b) = make_peer(12);
+    let (stop_a, rx_a) = mpsc::channel();
+    let (stop_b, rx_b) = mpsc::channel();
+    let (a_done_tx, a_done_rx) = mpsc::channel();
+
+    let handle_a = thread::spawn(move || {
+        let res =
+            run_fake_device_missing_channel(PeerKind(1), sock_a, key_a, leaf_a, verifying, rx_a);
+        let _ = a_done_tx.send(());
+        res
+    });
+    let handle_b = thread::spawn(move || {
+        // Wait until device A has already sent its bad accept response before device B accepts.
+        let _ = a_done_rx.recv_timeout(Duration::from_secs(2));
+        run_fake_device(PeerKind(1), sock_b, key_b, leaf_b, verifying, rx_b)
+    });
+
+    let candidates = Candidates::from([(id(11), phone(addr_a)), (id(12), phone(addr_b))]);
+    let report = probe_with(
+        &creds,
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+        |stopped, tick| {
+            while !stopped() && !tick(candidates.clone(), Signals::default())? {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    drop(stop_a);
+    drop(stop_b);
+    handle_a.join().unwrap().unwrap();
+    handle_b.join().unwrap().unwrap();
+    assert!(report.authenticated && report.logical_accepted);
+}
+
+#[test]
+fn autoprobe_final_ack_send_failure_allows_second_device_to_win() {
+    use crate::lyra::exchange_with_final_ack;
+
+    let uid = "1234567";
+    let (ca, der) = test_ca();
+    let signer = SigningKey::from_slice(&[3; 32]).unwrap();
+    let verifying = *signer.verifying_key();
+    let creds = Credentials {
+        uid: uid.into(),
+        did: [1, 2, 3, 4],
+        leaf: test_leaf(&ca, "client", &signer),
+        signer,
+        anchor: Certificate::from_der(&der).unwrap(),
+    };
+
+    let make_peer = |seed: u8| {
+        let key = SigningKey::from_slice(&[seed; 32]).unwrap();
+        let did = URL_SAFE_NO_PAD.encode([seed; 4]);
+        let cn = format!("lyra.{}.{did}.1", test_owner(&did, uid));
+        let leaf = test_leaf(&ca, &cn, &key);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = sock.local_addr().unwrap();
+        (key, leaf, sock, addr)
+    };
+
+    let (key_a, leaf_a, sock_a, addr_a) = make_peer(21);
+    let (key_b, leaf_b, sock_b, addr_b) = make_peer(22);
+    let (stop_a, rx_a) = mpsc::channel();
+    let (stop_b, rx_b) = mpsc::channel();
+    let (a_failed_tx, a_failed_rx) = mpsc::channel();
+    let a_failed_tx = std::sync::Mutex::new(Some(a_failed_tx));
+    let handle_a =
+        thread::spawn(move || run_fake_device(PeerKind(1), sock_a, key_a, leaf_a, verifying, rx_a));
+    let handle_b = thread::spawn(move || {
+        let _ = a_failed_rx.recv_timeout(Duration::from_secs(2));
+        run_fake_device(PeerKind(1), sock_b, key_b, leaf_b, verifying, rx_b)
+    });
+
+    let candidates = Candidates::from([(id(21), phone(addr_a)), (id(22), phone(addr_b))]);
+    let report = probe_with_exchange(
+        &creds,
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+        |stopped, tick| {
+            while !stopped() && !tick(candidates.clone(), Signals::default())? {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        },
+        |creds, endpoint, lifetime| {
+            let addr = endpoint.addr;
+            exchange_with_final_ack(creds, endpoint, lifetime, |transport, packet| {
+                if addr == addr_a {
+                    if let Some(tx) = a_failed_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    Err(anyhow::anyhow!("simulated final ack send failure"))
+                } else {
+                    transport.send(packet)
+                }
+            })
+        },
+    )
+    .unwrap();
+
+    drop(stop_a);
+    drop(stop_b);
+    handle_a.join().unwrap().unwrap();
+    handle_b.join().unwrap().unwrap();
+    assert!(report.authenticated && report.logical_accepted);
+}
+
+#[test]
+fn autoprobe_simultaneous_authentications_elect_exactly_one_winner() {
+    use crate::lyra::exchange_with_final_ack;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let uid = "1234567";
+    let (ca, der) = test_ca();
+    let signer = SigningKey::from_slice(&[3; 32]).unwrap();
+    let verifying = *signer.verifying_key();
+    let creds = Credentials {
+        uid: uid.into(),
+        did: [1, 2, 3, 4],
+        leaf: test_leaf(&ca, "client", &signer),
+        signer,
+        anchor: Certificate::from_der(&der).unwrap(),
+    };
+
+    const COUNT: usize = 4;
+    let mut candidates = Candidates::new();
+    let mut peers = Vec::new();
+    for i in 0..COUNT {
+        let seed = 31u8 + i as u8;
+        let key = SigningKey::from_slice(&[seed; 32]).unwrap();
+        let did = URL_SAFE_NO_PAD.encode([seed; 4]);
+        let cn = format!("lyra.{}.{did}.1", test_owner(&did, uid));
+        let leaf = test_leaf(&ca, &cn, &key);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = sock.local_addr().unwrap();
+        let (stop, rx) = mpsc::channel();
+        let handle =
+            thread::spawn(move || run_fake_device(PeerKind(1), sock, key, leaf, verifying, rx));
+        candidates.insert(id(seed), phone(addr));
+        peers.push((stop, handle));
+    }
+
+    let ack_sends = Arc::new(AtomicUsize::new(0));
+    let report = probe_with_exchange(
+        &creds,
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+        |stopped, tick| {
+            while !stopped() && !tick(candidates.clone(), Signals::default())? {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        },
+        |creds, endpoint, lifetime| {
+            let ack_sends = Arc::clone(&ack_sends);
+            exchange_with_final_ack(creds, endpoint, lifetime, move |transport, packet| {
+                ack_sends.fetch_add(1, Ordering::SeqCst);
+                transport.send(packet)
+            })
+        },
+    )
+    .unwrap();
+
+    for (stop, handle) in peers {
+        drop(stop);
+        let _ = handle.join().unwrap();
+    }
+    assert!(report.authenticated && report.logical_accepted);
+    assert_eq!(
+        ack_sends.load(Ordering::SeqCst),
+        1,
+        "exactly one winner may commit and send final ACK"
+    );
+
+    // Deterministic barrier contention: N threads race try_claim_with simultaneously.
+    let claim = Arc::new(ProbeClaim::default());
+    let start_race = Arc::new(Barrier::new(COUNT));
+    let committed_sends = Arc::new(AtomicUsize::new(0));
+    let mut racers = Vec::new();
+    for generation in 1..=COUNT as u64 {
+        let claim = Arc::clone(&claim);
+        let barrier = Arc::clone(&start_race);
+        let sends = Arc::clone(&committed_sends);
+        racers.push(thread::spawn(move || {
+            let gate = HandshakeGate::new();
+            barrier.wait();
+            claim
+                .try_claim_with(
+                    generation,
+                    &gate,
+                    || false,
+                    || {
+                        sends.fetch_add(1, Ordering::SeqCst);
+                        Ok::<(), ()>(())
+                    },
+                )
+                .unwrap()
+        }));
+    }
+    let winners: usize = racers
+        .into_iter()
+        .map(|h| usize::from(h.join().unwrap()))
+        .sum();
+    assert_eq!(winners, 1);
+    assert_eq!(committed_sends.load(Ordering::SeqCst), 1);
+    assert!(claim.winner().is_some());
+}
+
+#[test]
+fn winner_commit_races_cleanly_with_network_change_and_cancel() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    for round in 0..32u64 {
+        let start = Instant::now();
+        let mut pool = Pool::default();
+        let launch = pool
+            .admit(id(1), &phone("192.168.1.50:1234".parse().unwrap()), start)
+            .unwrap();
+        let claim = Arc::new(ProbeClaim::default());
+        let sent = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let worker_claim = Arc::clone(&claim);
+        let worker_gate = Arc::clone(&launch.gate);
+        let worker_sent = Arc::clone(&sent);
+        let worker_barrier = Arc::clone(&barrier);
+        let generation = launch.generation;
+
+        let commit = thread::spawn(move || {
+            worker_barrier.wait();
+            worker_claim
+                .try_claim_with(
+                    generation,
+                    &worker_gate,
+                    || false,
+                    || {
+                        worker_sent.fetch_add(1, Ordering::SeqCst);
+                        Ok::<(), ()>(())
+                    },
+                )
+                .unwrap()
+        });
+
+        barrier.wait();
+        if round % 2 == 0 {
+            pool.network_changed();
+        } else {
+            pool.cancel_attempt(launch.id, launch.generation);
+        }
+        let won = commit.join().unwrap();
+        let sent_count = sent.load(Ordering::SeqCst);
+        if won {
+            assert_eq!(sent_count, 1);
+            assert_eq!(claim.winner(), Some(generation));
+            assert!(!launch.gate.try_cancel_handshake());
+            assert!(pool.is_current(launch.id, generation));
+        } else {
+            assert_eq!(sent_count, 0);
+            assert_eq!(claim.winner(), None);
+            assert!(!claim.is_claimed());
+            assert!(launch.gate.is_stopped());
+            assert!(!pool.is_current(launch.id, generation));
+        }
+    }
+}

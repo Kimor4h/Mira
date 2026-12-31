@@ -234,16 +234,25 @@ impl HandshakeGate {
         self.stop.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(crate) fn try_authenticate(&self) -> bool {
+        self.try_authenticate_with(|| false, || Ok::<(), ()>(()))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn try_authenticate_with<E>(
+        &self,
+        stopped: impl FnOnce() -> bool,
+        send: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
         let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.phase.load(std::sync::atomic::Ordering::Acquire) != HANDSHAKING || stopped() {
+            return Ok(false);
+        }
+        send()?;
         self.phase
-            .compare_exchange(
-                HANDSHAKING,
-                AUTHENTICATED,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok()
+            .store(AUTHENTICATED, std::sync::atomic::Ordering::Release);
+        Ok(true)
     }
 
     pub(crate) fn try_cancel_handshake(&self) -> bool {
@@ -310,18 +319,30 @@ impl ProbeClaim {
             == Some(generation)
     }
 
+    #[cfg(test)]
     pub(crate) fn try_claim(&self, generation: u64, gate: &HandshakeGate) -> bool {
+        self.try_claim_with(generation, gate, || false, || Ok::<(), ()>(()))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn try_claim_with<E>(
+        &self,
+        generation: u64,
+        gate: &HandshakeGate,
+        stopped: impl FnOnce() -> bool,
+        send: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
         let mut decision = self.decision.lock().unwrap_or_else(|e| e.into_inner());
         if decision.winner.is_some() || decision.aborted {
-            return false;
+            return Ok(false);
         }
-        if !gate.try_authenticate() {
-            return false;
+        if !gate.try_authenticate_with(stopped, send)? {
+            return Ok(false);
         }
         decision.winner = Some(generation);
         self.claimed
             .store(true, std::sync::atomic::Ordering::Release);
-        true
+        Ok(true)
     }
 
     pub(crate) fn abort(&self) {
@@ -401,19 +422,36 @@ impl Lifetime<'_> {
         }
     }
 
-    fn commit_connected(&self) -> bool {
+    fn commit_connected_with<E>(
+        &self,
+        send: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
         match self {
-            Self::Probe(_) => true,
+            Self::Probe(_) => {
+                send()?;
+                Ok(true)
+            }
             Self::AutoProbe {
                 claim,
                 gate,
                 generation,
                 ..
-            } => !self.stopped(false, Instant::now()) && claim.try_claim(*generation, gate),
+            } => claim.try_claim_with(
+                *generation,
+                gate,
+                || self.stopped(false, Instant::now()),
+                send,
+            ),
             Self::Persistent {
                 gate: Some(gate), ..
-            } => !self.stopped(false, Instant::now()) && gate.try_authenticate(),
-            Self::Persistent { gate: None, .. } => !self.stopped(false, Instant::now()),
+            } => gate.try_authenticate_with(|| self.stopped(false, Instant::now()), send),
+            Self::Persistent { gate: None, .. } => {
+                if self.stopped(false, Instant::now()) {
+                    return Ok(false);
+                }
+                send()?;
+                Ok(true)
+            }
         }
     }
 
@@ -775,7 +813,7 @@ fn exchange_with_checks(
     authorized: impl Fn(Option<[u8; 32]>) -> io::Result<bool>,
     network: impl Fn(std::net::SocketAddr) -> Option<crate::service::recovery::Network>,
 ) -> Result<ConnectionReport> {
-    exchange_with_hook(
+    exchange_with_hooks(
         creds,
         endpoint,
         lifetime,
@@ -784,11 +822,57 @@ fn exchange_with_checks(
         authorized,
         network,
         || {},
+        |transport, packet| transport.send(packet),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn exchange_with_final_ack(
+    creds: &Credentials,
+    endpoint: crate::discovery::Endpoint,
+    lifetime: Lifetime,
+    send_final_ack: impl FnMut(&mut Transport, &[u8]) -> Result<()>,
+) -> Result<ConnectionReport> {
+    exchange_with_hooks(
+        creds,
+        endpoint,
+        lifetime,
+        None,
+        |_| Ok(()),
+        |grant| creds.still_authorized(grant),
+        crate::service::recovery::Network::for_peer,
+        || {},
+        send_final_ack,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn exchange_with_hook(
+    creds: &Credentials,
+    endpoint: crate::discovery::Endpoint,
+    lifetime: Lifetime,
+    clipboard: Option<&mut ClipboardSync>,
+    on_event: impl FnMut(SessionEvent) -> io::Result<()>,
+    authorized: impl Fn(Option<[u8; 32]>) -> io::Result<bool>,
+    network: impl Fn(std::net::SocketAddr) -> Option<crate::service::recovery::Network>,
+    before_initial_send: impl FnMut(),
+) -> Result<ConnectionReport> {
+    exchange_with_hooks(
+        creds,
+        endpoint,
+        lifetime,
+        clipboard,
+        on_event,
+        authorized,
+        network,
+        before_initial_send,
+        |transport, packet| transport.send(packet),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn exchange_with_hook(
+fn exchange_with_hooks(
     creds: &Credentials,
     endpoint: crate::discovery::Endpoint,
     lifetime: Lifetime,
@@ -797,6 +881,7 @@ fn exchange_with_hook(
     authorized: impl Fn(Option<[u8; 32]>) -> io::Result<bool>,
     network: impl Fn(std::net::SocketAddr) -> Option<crate::service::recovery::Network>,
     mut before_initial_send: impl FnMut(),
+    mut send_final_ack: impl FnMut(&mut Transport, &[u8]) -> Result<()>,
 ) -> Result<ConnectionReport> {
     use crate::service::standby::Kind;
     let trace = match lifetime {
@@ -960,20 +1045,37 @@ fn exchange_with_hook(
             250
         };
         let wait_until = wait_until.min(Instant::now() + Duration::from_millis(tick_ms));
-        let Some(packet) = transport.receive_with(wait_until, |link| {
-            if connected {
-                link.flush()?;
-                Ok(true)
-            } else {
-                match lifetime.send_handshake(|| link.flush()) {
-                    Some(result) => {
-                        result?;
-                        Ok(true)
+        let Some(packet) = transport.receive_with(
+            wait_until,
+            |link| {
+                if connected {
+                    link.flush()?;
+                    Ok(true)
+                } else {
+                    match lifetime.send_handshake(|| link.flush()) {
+                        Some(result) => {
+                            result?;
+                            Ok(true)
+                        }
+                        None => Ok(false),
                     }
-                    None => Ok(false),
                 }
-            }
-        })?
+            },
+            |socket, reply| {
+                if connected {
+                    socket.send(reply)?;
+                    Ok(true)
+                } else {
+                    match lifetime.send_handshake(|| socket.send(reply)) {
+                        Some(result) => {
+                            result?;
+                            Ok(true)
+                        }
+                        None => Ok(false),
+                    }
+                }
+            },
+        )?
         else {
             if Instant::now() >= deadline || lifetime.stopped(connected, Instant::now()) {
                 break;
@@ -1137,13 +1239,13 @@ fn exchange_with_hook(
             lifetime
                 .bind_named_peer(peer_key.as_ref().context("缺少设备身份证明")?)
                 .inspect_err(|_| trace.log(Kind::AuthFailed))?;
-            if !lifetime.commit_connected() {
+            let channel = LogicalChannel::from_logical(logical)?;
+            let ack = [integer(1, 3), message(4, &[])].concat();
+            let ack_packet = reply(logical, &ack, Some(&**key))?;
+            if !lifetime.commit_connected_with(|| send_final_ack(&mut transport, &ack_packet))? {
                 break;
             }
-            let channel = LogicalChannel::from_logical(logical)?;
             main_channel = (channel.full != 0).then_some(channel);
-            let ack = [integer(1, 3), message(4, &[])].concat();
-            transport.send(&reply(logical, &ack, Some(&**key))?)?;
             if let Some(sync) = clipboard.as_deref_mut() {
                 sync.begin_session()?;
                 transport.send(&networking::probe(creds, &key[..], sync.long_text())?)?;

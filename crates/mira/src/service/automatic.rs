@@ -451,6 +451,21 @@ fn probe_with(
     hold: Duration,
     observe: impl FnOnce(&dyn Fn() -> bool, &mut MonitorTick<'_>) -> io::Result<()>,
 ) -> io::Result<ConnectionReport> {
+    probe_with_exchange(creds, search, hold, observe, |creds, endpoint, lifetime| {
+        exchange(creds, endpoint, lifetime, None, |_| Ok(()))
+    })
+}
+
+fn probe_with_exchange<F>(
+    creds: &Credentials,
+    search: Duration,
+    hold: Duration,
+    observe: impl FnOnce(&dyn Fn() -> bool, &mut MonitorTick<'_>) -> io::Result<()>,
+    run_exchange: F,
+) -> io::Result<ConnectionReport>
+where
+    F: Fn(&Credentials, Endpoint, Lifetime<'_>) -> anyhow::Result<ConnectionReport> + Sync,
+{
     let until = Instant::now()
         .checked_add(search)
         .ok_or_else(|| io::Error::other("搜索时长过大"))?;
@@ -459,6 +474,7 @@ fn probe_with(
     let (winner, report) = mpsc::channel();
     let mut pool = Pool::default();
     let stopped = || claim.is_claimed() || Instant::now() >= until;
+    let run_exchange = &run_exchange;
     thread::scope(|scope| {
         let result = observe(&stopped, &mut |candidates, signals| {
             for (id, generation) in rx.try_iter() {
@@ -486,7 +502,7 @@ fn probe_with(
                         until,
                         hold,
                     };
-                    let result = exchange(creds, launch.endpoint, lifetime, None, |_| Ok(()));
+                    let result = run_exchange(creds, launch.endpoint, lifetime);
                     if claim.is_winner(launch.generation) {
                         let _ = winner.send(result.map_err(io::Error::other));
                     } else {
