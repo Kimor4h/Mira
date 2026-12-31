@@ -10,7 +10,7 @@ use dbus::{
     },
     message::SignalArgs,
 };
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 #[cfg(test)]
 #[test]
@@ -54,12 +54,64 @@ fn fragments(props: &PropMap) -> Fragments {
     data
 }
 
-pub(super) fn scan(
-    tx: mpsc::SyncSender<Packet>,
-    active: &AtomicBool,
-    extended: &AtomicU8,
-    stop: mpsc::Receiver<()>,
-) -> Result<(), dbus::Error> {
+fn wait_for_powered_adapter(
+    bus: &Connection,
+    handles: &ScanHandles,
+    stop: &StopSignal,
+) -> Result<ScanOutcome, dbus::Error> {
+    let ready = Arc::new(AtomicBool::new(false));
+    let added_ready = Arc::clone(&ready);
+    bus.add_match(
+        ObjectManagerInterfacesAdded::match_rule(None, None).with_sender(BLUEZ),
+        move |event: ObjectManagerInterfacesAdded, _, _| {
+            if event
+                .interfaces
+                .get(ADAPTER)
+                .and_then(|p| arg::prop_cast::<bool>(p, "Powered"))
+                == Some(&true)
+            {
+                added_ready.store(true, Ordering::Release);
+            }
+            true
+        },
+    )?;
+    let changed_ready = Arc::clone(&ready);
+    bus.add_match(
+        PropertiesPropertiesChanged::match_rule(None, None).with_sender(BLUEZ),
+        move |event: PropertiesPropertiesChanged, _, _| {
+            if event.interface_name == ADAPTER
+                && arg::prop_cast::<bool>(&event.changed_properties, "Powered") == Some(&true)
+            {
+                changed_ready.store(true, Ordering::Release);
+            }
+            true
+        },
+    )?;
+    // Re-check after subscribing so an adapter powered on during match setup is not missed.
+    let objects = bus.with_proxy(BLUEZ, "/", TIMEOUT).get_managed_objects()?;
+    if objects.into_values().any(|interfaces| {
+        interfaces
+            .get(ADAPTER)
+            .and_then(|p| arg::prop_cast::<bool>(p, "Powered"))
+            == Some(&true)
+    }) {
+        return Ok(ScanOutcome::RetryNow);
+    }
+    handles.mark_exited();
+    while !ready.load(Ordering::Acquire) {
+        if stop.is_stopped() {
+            return Ok(ScanOutcome::StoppedByCaller);
+        }
+        let _ = bus.process(Duration::from_millis(100))?;
+    }
+    Ok(ScanOutcome::RetryNow)
+}
+
+fn scan_once(
+    tx: &mpsc::SyncSender<Packet>,
+    handles: &ScanHandles,
+    stop: &StopSignal,
+) -> Result<ScanOutcome, dbus::Error> {
     let bus = Connection::new_system()?;
     let objects = bus.with_proxy(BLUEZ, "/", TIMEOUT).get_managed_objects()?;
     // Never replay cached Device1 properties from GetManagedObjects as live presence.
@@ -69,13 +121,20 @@ pub(super) fn scan(
             .and_then(|p| arg::prop_cast::<bool>(p, "Powered"))
             == Some(&true)
     }) else {
-        return Ok(());
+        return wait_for_powered_adapter(&bus, handles, stop);
     };
     let ext_support = interfaces
         .get(LE_ADV_MGR)
         .and_then(|p| arg::prop_cast::<Vec<String>>(p, "SupportedSecondaryChannels"))
         .map(|channels| !channels.is_empty());
-    set_extended(extended, ext_support);
+    handles.set_extended_capability(ext_support);
+    let scan_mode = ext_support.map(|supported| {
+        if supported {
+            BleScanMode::Extended
+        } else {
+            BleScanMode::Legacy
+        }
+    });
     let prefix = format!("{path}/");
     let added = tx.clone();
     let devices = prefix.clone();
@@ -91,14 +150,15 @@ pub(super) fn scan(
         },
     )?;
     let powered = Arc::new(AtomicBool::new(true));
-    let running = powered.clone();
+    let running = Arc::clone(&powered);
     let adapter_path = path.clone();
+    let changed_tx = tx.clone();
     bus.add_match(
         PropertiesPropertiesChanged::match_rule(None, None).with_sender(BLUEZ),
         move |event: PropertiesPropertiesChanged, _, msg| {
             if let Some(source) = msg.path() {
                 if event.interface_name == DEVICE && source.starts_with(&prefix) {
-                    submit(&tx, fragments(&event.changed_properties));
+                    submit(&changed_tx, fragments(&event.changed_properties));
                 }
                 if event.interface_name == ADAPTER
                     && source == adapter_path
@@ -117,19 +177,44 @@ pub(super) fn scan(
     filter.insert("Transport".into(), Variant(Box::new("le".to_owned())));
     filter.insert("DuplicateData".into(), Variant(Box::new(true)));
     let (): () = adapter.method_call(ADAPTER, "SetDiscoveryFilter", (filter,))?;
-    if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-        return Ok(());
+    if stop.is_stopped() {
+        return Ok(ScanOutcome::StoppedByCaller);
     }
     let (): () = adapter.method_call(ADAPTER, "StartDiscovery", ())?;
-    active.store(true, Ordering::Release);
-    while powered.load(Ordering::Acquire)
-        && matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty))
-    {
+    handles.mark_running(scan_mode);
+    let mut stopped_by_caller = false;
+    while powered.load(Ordering::Acquire) {
+        if stop.is_stopped() {
+            stopped_by_caller = true;
+            break;
+        }
         if bus.process(Duration::from_millis(100)).is_err() {
             break;
         }
     }
-    active.store(false, Ordering::Release);
+    handles.mark_exited();
     let _: Result<(), _> = adapter.method_call(ADAPTER, "StopDiscovery", ());
-    Ok(())
+    Ok(if stopped_by_caller {
+        ScanOutcome::StoppedByCaller
+    } else {
+        ScanOutcome::Exited { was_running: true }
+    })
+}
+
+pub(super) fn scan(
+    tx: &mpsc::SyncSender<Packet>,
+    handles: &ScanHandles,
+    stop: &StopSignal,
+) -> ScanOutcome {
+    match scan_once(tx, handles, stop) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            handles.mark_exited();
+            if stop.is_stopped() {
+                ScanOutcome::StoppedByCaller
+            } else {
+                ScanOutcome::Exited { was_running: false }
+            }
+        }
+    }
 }

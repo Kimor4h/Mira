@@ -1004,7 +1004,7 @@ fn loopback_discovery() {
     let mut discovery = Discovery::new(Network::current().unwrap(), Instant::now());
     // Keep this test confined to the private loopback daemon.
     let result = browse(
-        &mut Mdns::start(daemon).unwrap(),
+        Mdns::start(daemon).unwrap(),
         &mut discovery,
         None,
         Duration::from_secs(3),
@@ -1016,4 +1016,807 @@ fn loopback_discovery() {
     let report = discovery.state.snapshot(1);
     assert_eq!(report.local, 1, "{report:?}");
     assert!(report.devices.is_empty());
+}
+
+fn ble_fragments(
+    id: [u8; 4],
+    name: Option<&str>,
+    addr: Option<&str>,
+) -> advertisement::ble::Fragments {
+    let mut payload = vec![0u8, 0, 1];
+    payload.extend(id);
+    if let Some(name) = name {
+        let bytes = name.as_bytes();
+        assert!(bytes.len() <= 15);
+        payload.push(0x20 | (bytes.len() as u8));
+        payload.extend_from_slice(bytes);
+    }
+    if let Some(addr) = addr {
+        let parsed: std::net::SocketAddrV4 = addr.parse().unwrap();
+        payload.extend([0xa3, 0x81, 1, 0]);
+        payload.extend(parsed.ip().octets());
+        payload.extend(parsed.port().to_be_bytes());
+    }
+    let mut fragments = advertisement::ble::Fragments::default();
+    fragments.add_service(advertisement::ble::UUID, &payload);
+    fragments
+}
+
+struct FakeClock {
+    now: std::rc::Rc<std::cell::Cell<Instant>>,
+}
+
+impl FakeClock {
+    fn new(start: Instant) -> Self {
+        Self {
+            now: std::rc::Rc::new(std::cell::Cell::new(start)),
+        }
+    }
+
+    fn get(&self) -> Instant {
+        self.now.get()
+    }
+
+    fn advance(&self, delta: Duration) {
+        self.now.set(self.now.get() + delta);
+    }
+}
+
+struct MockMdns {
+    clock: FakeClock,
+    events: std::collections::VecDeque<(Duration, ServiceEvent)>,
+    start: Instant,
+    multicast: io::Result<(usize, usize)>,
+}
+
+impl MdnsSource for MockMdns {
+    fn recv_timeout(&mut self, timeout: Duration) -> Result<ServiceEvent, RecvTimeoutError> {
+        let now = self.clock.get();
+        let target = now + timeout;
+        if let Some((at, _)) = self.events.front() {
+            let fire_at = self.start + *at;
+            if fire_at <= target {
+                if fire_at > now {
+                    self.clock.now.set(fire_at);
+                }
+                let (_, event) = self.events.pop_front().unwrap();
+                return Ok(event);
+            }
+        }
+        self.clock.advance(timeout.max(Duration::from_millis(1)));
+        Err(RecvTimeoutError::Timeout)
+    }
+
+    fn rebrowse(&mut self, _state: &mut BrowseState, _local: &HashSet<IpAddr>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn multicast_counts(&self) -> io::Result<(usize, usize)> {
+        match &self.multicast {
+            Ok(counts) => Ok(*counts),
+            Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+        }
+    }
+}
+
+struct MockBle {
+    clock: FakeClock,
+    start: Instant,
+    state: std::cell::Cell<ble::ScannerState>,
+    extended: std::cell::Cell<Option<bool>>,
+    scan_mode: std::cell::Cell<Option<BleScanMode>>,
+    packets:
+        std::cell::RefCell<std::collections::VecDeque<(Duration, advertisement::ble::Fragments)>>,
+    activate_at: Option<Duration>,
+}
+
+impl BleSource for MockBle {
+    fn state(&self) -> ble::ScannerState {
+        if let Some(at) = self.activate_at
+            && self.clock.get().saturating_duration_since(self.start) >= at
+        {
+            self.state.set(ble::ScannerState::Running);
+        }
+        self.state.get()
+    }
+
+    fn extended(&self) -> Option<bool> {
+        self.extended.get()
+    }
+
+    fn scan_mode(&self) -> Option<BleScanMode> {
+        (self.state() == ble::ScannerState::Running)
+            .then(|| self.scan_mode.get())
+            .flatten()
+    }
+
+    fn pending(&self) -> Vec<(Instant, advertisement::ble::Fragments)> {
+        let now = self.clock.get();
+        let mut ready = Vec::new();
+        let mut queue = self.packets.borrow_mut();
+        while let Some((at, _)) = queue.front() {
+            let fire_at = self.start + *at;
+            if fire_at <= now {
+                let (_, fragments) = queue.pop_front().unwrap();
+                ready.push((fire_at, fragments));
+            } else {
+                break;
+            }
+        }
+        ready
+    }
+}
+
+fn run_named_scenario(
+    timeout: Duration,
+    mdns_events: Vec<(Duration, ServiceEvent)>,
+    ble_packets: Vec<(Duration, advertisement::ble::Fragments)>,
+    target_name: &str,
+) -> io::Result<(Report, Option<Endpoint>)> {
+    let start = Instant::now();
+    let clock = FakeClock::new(start);
+    let mdns_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let ble_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let sleep_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let now_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mut mdns_events = Some(mdns_events);
+    let mut ble_packets = Some(ble_packets);
+    let mut driver = Driver {
+        now: Box::new(move || now_clock.get()),
+        network: Box::new(|| Ok(network("255.255.255.0"))),
+        start_mdns: Box::new(move || {
+            Ok(MockMdns {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&mdns_clock.now),
+                },
+                events: mdns_events.take().unwrap_or_default().into(),
+                start,
+                multicast: Ok((1, 0)),
+            })
+        }),
+        start_ble: Box::new(move || {
+            Some(MockBle {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&ble_clock.now),
+                },
+                start,
+                state: std::cell::Cell::new(ble::ScannerState::Running),
+                extended: std::cell::Cell::new(Some(true)),
+                scan_mode: std::cell::Cell::new(Some(BleScanMode::Extended)),
+                packets: std::cell::RefCell::new(ble_packets.take().unwrap_or_default().into()),
+                activate_at: None,
+            })
+        }),
+        sleep: Box::new(move |d| sleep_clock.advance(d.max(Duration::from_millis(1)))),
+    };
+    run_with(
+        &mut driver,
+        timeout,
+        None,
+        Some(Target::Named(target_name)),
+        &|| false,
+    )
+}
+
+#[test]
+fn named_discovery_is_order_independent_and_resolves_transient_ble_conflicts() {
+    let a_id = *b"DevA";
+    let b_id = *b"DevB";
+
+    // 1. BLE duplicate names arrive first (A=Mi1, B=Mi1), then mDNS resolves B=Mi2 -> selects A.
+    let (_, ble_first) = run_named_scenario(
+        Duration::from_secs(2),
+        vec![
+            (
+                Duration::from_millis(300),
+                resolved("a", "192.168.1.10", &broadcast_for(0, a_id, Some(b"Mi1"))),
+            ),
+            (
+                Duration::from_millis(400),
+                resolved("b", "192.168.1.11", &broadcast_for(0, b_id, Some(b"Mi2"))),
+            ),
+        ],
+        vec![
+            (
+                Duration::from_millis(10),
+                ble_fragments(a_id, Some("Mi1"), Some("192.168.1.50:1234")),
+            ),
+            (
+                Duration::from_millis(10),
+                ble_fragments(b_id, Some("Mi1"), Some("192.168.1.51:1234")),
+            ),
+        ],
+        "Mi1",
+    )
+    .unwrap();
+    let peer_ble_first = ble_first.unwrap();
+    assert_eq!(peer_ble_first.name.as_deref(), Some("Mi1"));
+    assert_eq!(peer_ble_first.addr, "192.168.1.10:42731".parse().unwrap());
+
+    // 2. mDNS arrives first (A=Mi1, B=Mi2), then BLE duplicate names arrive -> identical selection.
+    let (_, mdns_first) = run_named_scenario(
+        Duration::from_secs(2),
+        vec![
+            (
+                Duration::from_millis(10),
+                resolved("a", "192.168.1.10", &broadcast_for(0, a_id, Some(b"Mi1"))),
+            ),
+            (
+                Duration::from_millis(10),
+                resolved("b", "192.168.1.11", &broadcast_for(0, b_id, Some(b"Mi2"))),
+            ),
+        ],
+        vec![
+            (
+                Duration::from_millis(300),
+                ble_fragments(a_id, Some("Mi1"), Some("192.168.1.50:1234")),
+            ),
+            (
+                Duration::from_millis(300),
+                ble_fragments(b_id, Some("Mi1"), Some("192.168.1.51:1234")),
+            ),
+        ],
+        "Mi1",
+    )
+    .unwrap();
+    assert_eq!(peer_ble_first, mdns_first.unwrap());
+
+    // 3. Genuine conflict remaining at search end is still rejected.
+    let err = run_named_scenario(
+        Duration::from_secs(1),
+        vec![
+            (
+                Duration::from_millis(10),
+                resolved("a", "192.168.1.10", &broadcast_for(0, a_id, Some(b"Mi1"))),
+            ),
+            (
+                Duration::from_millis(10),
+                resolved("b", "192.168.1.11", &broadcast_for(0, b_id, Some(b"Mi1"))),
+            ),
+        ],
+        vec![],
+        "Mi1",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("同名设备"));
+
+    // 4a. Duplicate mDNS peer withdraws before search ends -> selects remaining device.
+    let (_, after_withdraw) = run_named_scenario(
+        Duration::from_secs(2),
+        vec![
+            (
+                Duration::from_millis(10),
+                resolved("a", "192.168.1.10", &broadcast_for(0, a_id, Some(b"Mi1"))),
+            ),
+            (
+                Duration::from_millis(10),
+                resolved("b", "192.168.1.11", &broadcast_for(0, b_id, Some(b"Mi1"))),
+            ),
+            (
+                Duration::from_millis(500),
+                ServiceEvent::ServiceRemoved(SERVICE.into(), format!("b.{SERVICE}")),
+            ),
+        ],
+        vec![],
+        "Mi1",
+    )
+    .unwrap();
+    assert_eq!(
+        after_withdraw.unwrap().addr,
+        "192.168.1.10:42731".parse().unwrap()
+    );
+
+    // 4b. Duplicate BLE peer expires after 30s TTL before search ends -> selects remaining device.
+    let (_, after_ttl) = run_named_scenario(
+        Duration::from_secs(32),
+        vec![(
+            Duration::from_millis(10),
+            resolved("a", "192.168.1.10", &broadcast_for(0, a_id, Some(b"Mi1"))),
+        )],
+        vec![(
+            Duration::from_millis(10),
+            ble_fragments(b_id, Some("Mi1"), Some("192.168.1.51:1234")),
+        )],
+        "Mi1",
+    )
+    .unwrap();
+    assert_eq!(
+        after_ttl.unwrap().addr,
+        "192.168.1.10:42731".parse().unwrap()
+    );
+}
+
+#[test]
+fn full_mdns_table_never_leaks_hidden_name_across_ble_or_online_signals() {
+    let now = Instant::now();
+    let net = network("255.255.255.0");
+    let target_id = DeviceId {
+        device_type: 1,
+        id: *b"Orca",
+    };
+
+    for fill_with_resolved in [false, true] {
+        for ble_first in [true, false] {
+            let mut state = BrowseState::default();
+            for i in 0..MAX_SERVICES {
+                if fill_with_resolved {
+                    let id = [i as u8, 1, 2, 3];
+                    state.observe(
+                        resolved(
+                            &format!("peer{i}"),
+                            &format!("192.168.1.{}", 10 + (i % 200)),
+                            &broadcast_for(0, id, Some(format!("Other{i}").as_bytes())),
+                        ),
+                        &net.local,
+                    );
+                } else {
+                    state.observe(
+                        ServiceEvent::ServiceFound(SERVICE.into(), format!("pending{i}.{SERVICE}")),
+                        &net.local,
+                    );
+                }
+            }
+            assert_eq!(state.mdns.len(), MAX_SERVICES);
+
+            if ble_first {
+                state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+            }
+            state.observe(
+                resolved(
+                    "hidden-extra",
+                    "192.168.1.240",
+                    &broadcast_for(8, *b"Orca", Some(b"secret")),
+                ),
+                &net.local,
+            );
+            if !ble_first {
+                state.observe_ble(beacon(Some("192.168.1.150:1234")), now, &net);
+            }
+
+            // Consistent across candidates(), snapshot(), named_peer(), and hidden_names() (Event::Online).
+            let candidate = state.candidates().remove(&target_id).unwrap();
+            assert_eq!(candidate.name, None);
+            assert!(state.named_peer("nearby").unwrap().is_none());
+            assert!(state.named_peer("secret").unwrap().is_none());
+            assert!(state.hidden_names().contains(&target_id));
+            let snapshot = state.snapshot(1);
+            assert!(
+                !snapshot
+                    .devices
+                    .iter()
+                    .any(|d| d.name.as_deref() == Some("nearby"))
+            );
+            assert!(
+                snapshot
+                    .devices
+                    .iter()
+                    .any(|d| d.name.is_none() && d.device_type == 1)
+            );
+
+            // Withdrawing the hidden overflow record recomputes and restores the public BLE name.
+            state.observe(
+                ServiceEvent::ServiceRemoved(SERVICE.into(), format!("hidden-extra.{SERVICE}")),
+                &net.local,
+            );
+            assert!(!state.hidden_names().contains(&target_id));
+            assert_eq!(
+                state.named_peer("nearby").unwrap().unwrap().addr,
+                "192.168.1.150:1234".parse().unwrap()
+            );
+        }
+    }
+
+    // Network switch clears overflow hidden state completely.
+    let mut scan = Discovery::new(network("255.255.255.0"), now);
+    for i in 0..MAX_SERVICES {
+        scan.state.observe(
+            ServiceEvent::ServiceFound(SERVICE.into(), format!("p{i}.{SERVICE}")),
+            &scan.network.local,
+        );
+    }
+    scan.state
+        .observe_ble(beacon(Some("192.168.1.150:1234")), now, &scan.network);
+    scan.state.observe(
+        resolved(
+            "hidden-extra",
+            "192.168.1.240",
+            &hidden_without_port(*b"Orca", b"secret"),
+        ),
+        &scan.network.local,
+    );
+    assert!(scan.state.hidden_names().contains(&target_id));
+    assert!(scan.refresh(network("255.255.255.128"), now + Duration::from_secs(1)));
+    assert!(scan.state.hidden_names().is_empty());
+    assert!(scan.state.candidates().is_empty());
+}
+
+#[test]
+fn mdns_failures_degrade_to_ble_and_report_when_all_sources_unavailable() {
+    let start = Instant::now();
+
+    // 1. mDNS init/subscribe fails while BLE is healthy -> BLE same-subnet endpoint succeeds,
+    // out-of-subnet & presence-only BLE beacons are still filtered out, and mdns_error is recorded.
+    let clock = FakeClock::new(start);
+    let now_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let ble_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let sleep_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mut packets = Some(vec![
+        (
+            Duration::from_millis(20),
+            ble_fragments(*b"Pres", Some("Ghost"), None),
+        ),
+        (
+            Duration::from_millis(30),
+            ble_fragments(*b"OutS", Some("WrongNet"), Some("10.0.0.5:1234")),
+        ),
+        (
+            Duration::from_millis(40),
+            ble_fragments(*b"Good", Some("MiBle"), Some("192.168.1.150:1234")),
+        ),
+    ]);
+    let mut driver = Driver::<MockMdns, MockBle> {
+        now: Box::new(move || now_clock.get()),
+        network: Box::new(|| Ok(network("255.255.255.0"))),
+        start_mdns: Box::new(|| Err(io::Error::other("simulated mDNS init failure"))),
+        start_ble: Box::new(move || {
+            Some(MockBle {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&ble_clock.now),
+                },
+                start,
+                state: std::cell::Cell::new(ble::ScannerState::Running),
+                extended: std::cell::Cell::new(Some(true)),
+                scan_mode: std::cell::Cell::new(Some(BleScanMode::Extended)),
+                packets: std::cell::RefCell::new(packets.take().unwrap_or_default().into()),
+                activate_at: None,
+            })
+        }),
+        sleep: Box::new(move |d| sleep_clock.advance(d.max(Duration::from_millis(1)))),
+    };
+    let (report, endpoint) = run_with(
+        &mut driver,
+        Duration::from_secs(1),
+        None,
+        Some(Target::Named("MiBle")),
+        &|| false,
+    )
+    .unwrap();
+    assert!(report.mdns_error);
+    assert!(report.ble_available);
+    assert_eq!((report.ble_observed, report.ble_endpoints), (3, 1));
+    assert_eq!(report.devices.len(), 1);
+    assert!(report.hint().contains("mDNS"));
+    let peer = endpoint.unwrap();
+    assert!(!peer.via_mdns());
+    assert_eq!(peer.addr, "192.168.1.150:1234".parse().unwrap());
+
+    // 2. BLE discovers valid endpoint while final mDNS multicast status query times out -> preserved.
+    let clock = FakeClock::new(start);
+    let now_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mdns_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let ble_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let sleep_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mut packets = Some(vec![(
+        Duration::from_millis(20),
+        ble_fragments(*b"Good", Some("MiBle"), Some("192.168.1.150:1234")),
+    )]);
+    let mut driver = Driver {
+        now: Box::new(move || now_clock.get()),
+        network: Box::new(|| Ok(network("255.255.255.0"))),
+        start_mdns: Box::new(move || {
+            Ok(MockMdns {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&mdns_clock.now),
+                },
+                events: Default::default(),
+                start,
+                multicast: Err(io::Error::new(io::ErrorKind::TimedOut, "status timeout")),
+            })
+        }),
+        start_ble: Box::new(move || {
+            Some(MockBle {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&ble_clock.now),
+                },
+                start,
+                state: std::cell::Cell::new(ble::ScannerState::Running),
+                extended: std::cell::Cell::new(Some(true)),
+                scan_mode: std::cell::Cell::new(Some(BleScanMode::Extended)),
+                packets: std::cell::RefCell::new(packets.take().unwrap_or_default().into()),
+                activate_at: None,
+            })
+        }),
+        sleep: Box::new(move |d| sleep_clock.advance(d.max(Duration::from_millis(1)))),
+    };
+    let (report, endpoint) = run_with(
+        &mut driver,
+        Duration::from_secs(1),
+        None,
+        Some(Target::Named("MiBle")),
+        &|| false,
+    )
+    .unwrap();
+    assert!(report.mdns_error);
+    assert_eq!(
+        endpoint.unwrap().addr,
+        "192.168.1.150:1234".parse().unwrap()
+    );
+
+    // 3. Network switches mid-window and mDNS restart fails -> BLE continues on new network.
+    let clock = FakeClock::new(start);
+    let now_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mdns_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let ble_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let sleep_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let net_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mut mdns_starts = 0u8;
+    let mut ble_starts = 0u8;
+    let mut driver = Driver {
+        now: Box::new(move || now_clock.get()),
+        network: Box::new(move || {
+            if net_clock.get().saturating_duration_since(start) < Duration::from_secs(2) {
+                Ok(network("255.255.255.0"))
+            } else {
+                Ok(network("255.255.255.128"))
+            }
+        }),
+        start_mdns: Box::new(move || {
+            mdns_starts += 1;
+            if mdns_starts == 1 {
+                Ok(MockMdns {
+                    clock: FakeClock {
+                        now: std::rc::Rc::clone(&mdns_clock.now),
+                    },
+                    events: Default::default(),
+                    start,
+                    multicast: Ok((1, 0)),
+                })
+            } else {
+                Err(io::Error::other("mdns restart failed after network switch"))
+            }
+        }),
+        start_ble: Box::new(move || {
+            ble_starts += 1;
+            let pkts = if ble_starts >= 2 {
+                vec![(
+                    Duration::from_secs(3),
+                    ble_fragments(*b"NewN", Some("NewNet"), Some("192.168.1.160:1234")),
+                )]
+            } else {
+                vec![]
+            };
+            Some(MockBle {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&ble_clock.now),
+                },
+                start,
+                state: std::cell::Cell::new(ble::ScannerState::Running),
+                extended: std::cell::Cell::new(Some(true)),
+                scan_mode: std::cell::Cell::new(Some(BleScanMode::Extended)),
+                packets: std::cell::RefCell::new(pkts.into()),
+                activate_at: None,
+            })
+        }),
+        sleep: Box::new(move |d| sleep_clock.advance(d.max(Duration::from_millis(1)))),
+    };
+    let (report, endpoint) = run_with(
+        &mut driver,
+        Duration::from_secs(4),
+        None,
+        Some(Target::Named("NewNet")),
+        &|| false,
+    )
+    .unwrap();
+    assert!(report.mdns_error);
+    assert_eq!(
+        endpoint.unwrap().addr,
+        "192.168.1.160:1234".parse().unwrap()
+    );
+
+    // 3b. mDNS browse stops/fails mid-window (SearchStopped) -> degrades cleanly to BLE.
+    let clock = FakeClock::new(start);
+    let now_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mdns_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let ble_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let sleep_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mut packets = Some(vec![(
+        Duration::from_millis(300),
+        ble_fragments(*b"MidB", Some("BleAfterStop"), Some("192.168.1.165:1234")),
+    )]);
+    let mut driver = Driver {
+        now: Box::new(move || now_clock.get()),
+        network: Box::new(|| Ok(network("255.255.255.0"))),
+        start_mdns: Box::new(move || {
+            Ok(MockMdns {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&mdns_clock.now),
+                },
+                events: vec![(
+                    Duration::from_millis(50),
+                    ServiceEvent::SearchStopped(SERVICE.into()),
+                )]
+                .into(),
+                start,
+                multicast: Ok((1, 0)),
+            })
+        }),
+        start_ble: Box::new(move || {
+            Some(MockBle {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&ble_clock.now),
+                },
+                start,
+                state: std::cell::Cell::new(ble::ScannerState::Running),
+                extended: std::cell::Cell::new(Some(true)),
+                scan_mode: std::cell::Cell::new(Some(BleScanMode::Extended)),
+                packets: std::cell::RefCell::new(packets.take().unwrap_or_default().into()),
+                activate_at: None,
+            })
+        }),
+        sleep: Box::new(move |d| sleep_clock.advance(d.max(Duration::from_millis(1)))),
+    };
+    let (report, endpoint) = run_with(
+        &mut driver,
+        Duration::from_secs(1),
+        None,
+        Some(Target::Named("BleAfterStop")),
+        &|| false,
+    )
+    .unwrap();
+    assert!(report.mdns_error);
+    assert_eq!(
+        endpoint.unwrap().addr,
+        "192.168.1.165:1234".parse().unwrap()
+    );
+
+    // 4. Both mDNS and BLE are unavailable -> returns clear error.
+    let clock = FakeClock::new(start);
+    let now_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let ble_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let sleep_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mut driver = Driver::<MockMdns, MockBle> {
+        now: Box::new(move || now_clock.get()),
+        network: Box::new(|| Ok(network("255.255.255.0"))),
+        start_mdns: Box::new(|| Err(io::Error::other("udp 5353 unavailable"))),
+        start_ble: Box::new(move || {
+            Some(MockBle {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&ble_clock.now),
+                },
+                start,
+                state: std::cell::Cell::new(ble::ScannerState::Exited),
+                extended: std::cell::Cell::new(None),
+                scan_mode: std::cell::Cell::new(None),
+                packets: Default::default(),
+                activate_at: None,
+            })
+        }),
+        sleep: Box::new(move |d| sleep_clock.advance(d.max(Duration::from_millis(1)))),
+    };
+    let err = run_with(&mut driver, Duration::from_secs(2), None, None, &|| false).unwrap_err();
+    assert!(err.to_string().contains("mDNS 和 BLE 发现均不可用"));
+}
+
+#[test]
+fn discovery_loop_picks_up_ble_recovery_without_network_change_and_reports_fallback_hint() {
+    let start = Instant::now();
+    let clock = FakeClock::new(start);
+    let now_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mdns_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let ble_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let sleep_clock = FakeClock {
+        now: std::rc::Rc::clone(&clock.now),
+    };
+    let mut packets = Some(vec![(
+        Duration::from_secs(2),
+        ble_fragments(*b"Wake", Some("Recovered"), Some("192.168.1.155:1234")),
+    )]);
+    let mut driver = Driver {
+        now: Box::new(move || now_clock.get()),
+        network: Box::new(|| Ok(network("255.255.255.0"))),
+        start_mdns: Box::new(move || {
+            Ok(MockMdns {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&mdns_clock.now),
+                },
+                events: Default::default(),
+                start,
+                multicast: Ok((1, 0)),
+            })
+        }),
+        start_ble: Box::new(move || {
+            Some(MockBle {
+                clock: FakeClock {
+                    now: std::rc::Rc::clone(&ble_clock.now),
+                },
+                start,
+                // Starts Exited (Bluetooth off), then turns on at t=1500ms without network change.
+                state: std::cell::Cell::new(ble::ScannerState::Exited),
+                extended: std::cell::Cell::new(Some(true)),
+                scan_mode: std::cell::Cell::new(Some(BleScanMode::Legacy)),
+                packets: std::cell::RefCell::new(packets.take().unwrap_or_default().into()),
+                activate_at: Some(Duration::from_millis(1500)),
+            })
+        }),
+        sleep: Box::new(move |d| sleep_clock.advance(d.max(Duration::from_millis(1)))),
+    };
+    let (report, endpoint) = run_with(
+        &mut driver,
+        Duration::from_secs(3),
+        None,
+        Some(Target::Named("Recovered")),
+        &|| false,
+    )
+    .unwrap();
+    assert!(report.ble_available);
+    assert_eq!(report.ble_extended, Some(true));
+    assert_eq!(report.ble_scan_mode, Some(BleScanMode::Legacy));
+    assert_eq!(
+        endpoint.unwrap().addr,
+        "192.168.1.155:1234".parse().unwrap()
+    );
+
+    // Hint distinguishes hardware unsupported vs runtime legacy fallback.
+    let fallback_report = Report {
+        interfaces: 1,
+        mdns_ipv4: 1,
+        ble_available: true,
+        ble_extended: Some(true),
+        ble_scan_mode: Some(BleScanMode::Legacy),
+        ..Report::default()
+    };
+    assert!(fallback_report.hint().contains("回退传统扫描"));
+    assert!(!fallback_report.hint().contains("当前蓝牙不支持"));
 }

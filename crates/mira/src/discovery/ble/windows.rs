@@ -1,6 +1,5 @@
 use super::*;
 use crate::advertisement::ble::{COMPANY, MAX_PACKET, SERVICE, UUID};
-use std::time::Duration;
 use windows::{
     Devices::Bluetooth::{
         Advertisement::{
@@ -63,18 +62,21 @@ fn fragments(event: &Received) -> Result<Fragments> {
 
 fn run_watcher(
     tx: &mpsc::SyncSender<Packet>,
-    active: &AtomicBool,
-    stop: &mpsc::Receiver<()>,
-    extended: bool,
-) -> Result<bool> {
+    handles: &ScanHandles,
+    stop: &StopSignal,
+    mode: BleScanMode,
+) -> Result<ModeAttemptOutcome> {
     let watcher = Watcher::new()?;
     watcher.SetScanningMode(BluetoothLEScanningMode::Active)?;
-    if extended {
+    if mode == BleScanMode::Extended {
         watcher.SetAllowExtendedAdvertisements(true)?;
     }
     let sender = tx.clone();
+    let attempt_alive = Arc::new(AtomicBool::new(true));
+    let callback_alive = Arc::clone(&attempt_alive);
     let handler = TypedEventHandler::<Watcher, Received>::new(move |_, event| {
-        if let Some(event) = event.as_ref()
+        if callback_alive.load(Ordering::Acquire)
+            && let Some(event) = event.as_ref()
             && let Ok(data) = fragments(event)
         {
             submit(&sender, data);
@@ -83,27 +85,37 @@ fn run_watcher(
     });
     let token = watcher.Received(&handler)?;
     let mut stopped_by_caller = false;
-    if matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) && watcher.Start().is_ok() {
-        let started_at = Instant::now();
-        loop {
-            match watcher.Status() {
-                Ok(Status::Started) => active.store(true, Ordering::Release),
-                Ok(Status::Created) if started_at.elapsed() < Duration::from_secs(2) => {}
-                _ => break,
+    let mut was_running = false;
+    if !stop.is_stopped() {
+        if watcher.Start().is_ok() {
+            let started_at = Instant::now();
+            loop {
+                match watcher.Status() {
+                    Ok(Status::Started) => {
+                        was_running = true;
+                        handles.mark_running(Some(mode));
+                    }
+                    Ok(Status::Created) if started_at.elapsed() < Duration::from_secs(2) => {}
+                    _ => break,
+                }
+                if stop.wait_timeout(Duration::from_millis(100)) {
+                    stopped_by_caller = true;
+                    break;
+                }
             }
-            if !matches!(
-                stop.recv_timeout(Duration::from_millis(100)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                stopped_by_caller = true;
-                break;
-            }
+            let _ = watcher.Stop();
         }
-        let _ = watcher.Stop();
+    } else {
+        stopped_by_caller = true;
     }
-    active.store(false, Ordering::Release);
+    attempt_alive.store(false, Ordering::Release);
+    handles.mark_exited();
     let _ = watcher.RemoveReceived(token);
-    Ok(stopped_by_caller)
+    Ok(if stopped_by_caller {
+        ModeAttemptOutcome::StoppedByCaller { was_running }
+    } else {
+        ModeAttemptOutcome::Ended { was_running }
+    })
 }
 
 fn supports_extended_advertising() -> Option<bool> {
@@ -112,24 +124,18 @@ fn supports_extended_advertising() -> Option<bool> {
 }
 
 pub(super) fn scan(
-    tx: mpsc::SyncSender<Packet>,
-    active: &AtomicBool,
-    extended: &AtomicU8,
-    stop: mpsc::Receiver<()>,
-) -> Result<()> {
+    tx: &mpsc::SyncSender<Packet>,
+    handles: &ScanHandles,
+    stop: &StopSignal,
+) -> ScanOutcome {
     let ext_support = supports_extended_advertising();
-    set_extended(extended, ext_support);
-    if ext_support == Some(false) {
-        let _ = run_watcher(&tx, active, &stop, false);
-        return Ok(());
-    }
-    // Adapters without Bluetooth 5 extended advertising fail or abort immediately
-    // when AllowExtendedAdvertisements is enabled; retry with legacy scanning.
-    if !run_watcher(&tx, active, &stop, true).unwrap_or(false)
-        && matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty))
-    {
-        set_extended(extended, Some(false));
-        let _ = run_watcher(&tx, active, &stop, false);
-    }
-    Ok(())
+    run_extended_with_fallback(
+        ext_support,
+        handles,
+        || stop.is_stopped(),
+        |mode| match run_watcher(tx, handles, stop, mode) {
+            Ok(outcome) => outcome,
+            Err(_) => ModeAttemptOutcome::Failed,
+        },
+    )
 }

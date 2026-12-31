@@ -3,9 +3,12 @@ use super::*;
 #[derive(Default)]
 pub(super) struct BrowseState {
     pub(super) mdns: BTreeMap<String, Observation>,
+    mdns_hidden_overflow: BTreeMap<String, DeviceId>,
     ble: BTreeMap<DeviceId, Sighting>,
     pub(super) ble_available: bool,
     pub(super) ble_extended: Option<bool>,
+    pub(super) ble_scan_mode: Option<BleScanMode>,
+    pub(super) mdns_error: bool,
 }
 
 struct Sighting {
@@ -17,6 +20,10 @@ struct Sighting {
 pub(super) const BLE_TTL: Duration = Duration::from_secs(30);
 
 impl BrowseState {
+    pub(super) fn ble_observed(&self) -> usize {
+        self.ble.len()
+    }
+
     pub(super) fn expire(&mut self, now: Instant) {
         self.ble
             .retain(|_, entry| now.saturating_duration_since(entry.last_seen) < BLE_TTL);
@@ -68,6 +75,66 @@ impl BrowseState {
         hint
     }
 
+    fn hidden_device(observation: &Observation) -> Option<DeviceId> {
+        match observation {
+            Observation::Remote {
+                id,
+                device,
+                name_hidden: true,
+                ..
+            } => Some(DeviceId {
+                device_type: device.device_type,
+                id: *id,
+            }),
+            Observation::NoEndpoint {
+                device,
+                name_hidden: true,
+            } => Some(*device),
+            _ => None,
+        }
+    }
+
+    fn mdns_table_hidden(&self) -> HashSet<DeviceId> {
+        self.mdns.values().filter_map(Self::hidden_device).collect()
+    }
+
+    fn record_hidden_overflow(&mut self, key: String, device_id: DeviceId) {
+        if let Some(existing) = self.mdns_hidden_overflow.get_mut(&key) {
+            *existing = device_id;
+            return;
+        }
+        if self.mdns_hidden_overflow.len() >= MAX_SERVICES {
+            let evict = if self.ble.contains_key(&device_id) {
+                self.mdns_hidden_overflow
+                    .iter()
+                    .find(|(_, d)| !self.ble.contains_key(d))
+                    .or_else(|| {
+                        let table_hidden = self.mdns_table_hidden();
+                        self.mdns_hidden_overflow
+                            .iter()
+                            .find(|(_, d)| table_hidden.contains(d))
+                    })
+                    .or_else(|| {
+                        let mut counts = std::collections::HashMap::<DeviceId, usize>::new();
+                        for d in self.mdns_hidden_overflow.values() {
+                            *counts.entry(*d).or_insert(0) += 1;
+                        }
+                        self.mdns_hidden_overflow
+                            .iter()
+                            .find(|(_, d)| counts.get(d).copied().unwrap_or(0) > 1)
+                    })
+                    .map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            let Some(evict) = evict else {
+                return;
+            };
+            self.mdns_hidden_overflow.remove(&evict);
+        }
+        self.mdns_hidden_overflow.insert(key, device_id);
+    }
+
     pub(super) fn observe(&mut self, event: ServiceEvent, local: &HashSet<IpAddr>) {
         match event {
             ServiceEvent::ServiceFound(_, key) => {
@@ -85,6 +152,7 @@ impl BrowseState {
                 );
                 let key = service.get_fullname().to_ascii_lowercase();
                 if self.mdns.len() < MAX_SERVICES || self.mdns.contains_key(&key) {
+                    self.mdns_hidden_overflow.remove(&key);
                     if let Observation::Remote { id, device, .. } = &status {
                         let device_id = DeviceId {
                             device_type: device.device_type,
@@ -95,10 +163,16 @@ impl BrowseState {
                         }
                     }
                     self.mdns.insert(key, status);
+                } else if let Some(device_id) = Self::hidden_device(&status) {
+                    self.record_hidden_overflow(key, device_id);
+                } else {
+                    self.mdns_hidden_overflow.remove(&key);
                 }
             }
             ServiceEvent::ServiceRemoved(_, key) => {
-                self.mdns.remove(&key.to_ascii_lowercase());
+                let key = key.to_ascii_lowercase();
+                self.mdns.remove(&key);
+                self.mdns_hidden_overflow.remove(&key);
             }
             _ => {}
         }
@@ -118,29 +192,8 @@ impl BrowseState {
     }
 
     fn mdns_hidden(&self) -> HashSet<DeviceId> {
-        let mut hidden = HashSet::new();
-        for observation in self.mdns.values() {
-            match observation {
-                Observation::Remote {
-                    id,
-                    device,
-                    name_hidden: true,
-                    ..
-                } => {
-                    hidden.insert(DeviceId {
-                        device_type: device.device_type,
-                        id: *id,
-                    });
-                }
-                Observation::NoEndpoint {
-                    device,
-                    name_hidden: true,
-                } => {
-                    hidden.insert(*device);
-                }
-                _ => {}
-            }
-        }
+        let mut hidden = self.mdns_table_hidden();
+        hidden.extend(self.mdns_hidden_overflow.values().copied());
         hidden
     }
 
@@ -257,10 +310,12 @@ impl BrowseState {
     pub(super) fn snapshot(&self, interfaces: usize) -> Report {
         let mut result = Report {
             interfaces,
+            mdns_error: self.mdns_error,
             ..Report::default()
         };
         result.ble_available = self.ble_available;
-        result.ble_extended = self.ble_available.then_some(self.ble_extended).flatten();
+        result.ble_extended = self.ble_extended;
+        result.ble_scan_mode = self.ble_available.then_some(self.ble_scan_mode).flatten();
         result.ble_observed = self.ble.len();
         result.ble_endpoints = self
             .ble
