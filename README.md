@@ -33,7 +33,7 @@ cargo build --release --locked
 ./target/release/mira login
 ```
 
-用 `mira daemon status` 查看已连接设备的名称、类型和数量。已经登录的用户可直接运行 `mira daemon start`。旧配置中如有 `name`，仍只连接该设备。使用 `mira autostart status`、`enable`、`disable` 管理桌面自启。后台剪贴板和文件共享需通过 `mira config authorize` 为当前账号授权，旧配置不会自动获得共享权限。详见[使用手册](docs/usage.md)与[桌面端说明](docs/desktop.md)。
+用 `mira daemon status` 查看已连接设备的名称、类型和数量。已经登录的用户可直接运行 `mira daemon start`。CLI 会按旧配置中的 `name` 限制连接范围。使用 `mira autostart status`、`enable`、`disable` 管理 CLI 后台自启。Mira 桌面应用的自启可在桌面端设置中管理。后台剪贴板和文件共享需通过 `mira config authorize` 为当前账号授权，旧配置不会自动获得共享权限。详见[使用手册](docs/usage.md)与[桌面端说明](docs/desktop.md)。
 
 ## 许可证
 

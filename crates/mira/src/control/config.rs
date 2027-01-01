@@ -64,11 +64,56 @@ fn write_raw_atomic_unlocked(path: &Path, contents: &str) -> io::Result<()> {
     }
     temp.write_all(contents.as_bytes())?;
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|error| {
-        Fault::ConfigCreate.error();
-        error.error
-    })?;
-    Ok(())
+    persist_config(temp, path, std::thread::sleep).inspect_err(|_| Fault::ConfigCreate.error())
+}
+
+// Windows readers can briefly deny a rename. Keep the synced temporary file
+// and configuration lock, retrying only the atomic replacement.
+fn persist_config(
+    mut temp: tempfile::NamedTempFile,
+    path: &Path,
+    mut wait: impl FnMut(std::time::Duration),
+) -> io::Result<()> {
+    let mut delays = [2, 5, 10, 20, 40].into_iter();
+    loop {
+        let err = match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+        if !cfg!(windows) || !matches!(err.error.raw_os_error(), Some(5 | 32 | 33)) {
+            return Err(err.error);
+        }
+        let Some(delay) = delays.next() else {
+            return Err(err.error);
+        };
+        temp = err.file;
+        wait(std::time::Duration::from_millis(delay));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn atomic_replacement_retries_only_while_windows_reader_blocks_rename() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "old").unwrap();
+    // FILE_SHARE_READ without FILE_SHARE_DELETE prevents replacing the file.
+    let reader = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let mut reader = Some(reader);
+    let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    temp.write_all(b"new").unwrap();
+    persist_config(temp, &path, |_| {
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        drop(reader.take());
+    })
+    .unwrap();
+    assert!(reader.is_none());
+    assert_eq!(fs::read_to_string(path).unwrap(), "new");
 }
 
 /// Exclusive cross-process and inter-thread lock for mutating `config.toml` and its sharing

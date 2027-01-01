@@ -64,7 +64,7 @@ export function useQrLogin(options: UseQrLoginOptions = {}) {
       setNotice(
         event.warning ??
           (event.daemon_started
-            ? "扫码登录成功，设备证书已就绪并已启动后台服务。"
+            ? "扫码登录成功，正在自动连接同账号设备。"
             : "扫码登录成功，设备证书已就绪。"),
       );
       void refreshOverview(true);

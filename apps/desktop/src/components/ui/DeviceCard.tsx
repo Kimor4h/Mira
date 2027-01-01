@@ -6,7 +6,6 @@ import { deviceKindLabel, type DeviceDto } from "@/types/mira";
 interface DeviceCardProps {
   device: DeviceDto;
   badge?: ReactNode;
-  action?: ReactNode;
   subtitle?: string;
 }
 
@@ -43,7 +42,6 @@ function deviceVisual(deviceType: number) {
 export function DeviceCard({
   device,
   badge,
-  action,
   subtitle,
 }: DeviceCardProps) {
   const { icon, iconClass, tileClass } = deviceVisual(device.device_type);
@@ -72,7 +70,6 @@ export function DeviceCard({
           </p>
         </div>
       </div>
-      {action && <div className="shrink-0">{action}</div>}
     </div>
   );
 }

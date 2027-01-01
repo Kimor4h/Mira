@@ -21,7 +21,6 @@ import {
 } from "lucide-react";
 import miraLogo from "@/assets/mira-logo.png";
 import { InkSwitch } from "@/components/motion/InkSwitch";
-import { SlidingSegmented } from "@/components/motion/SlidingSegmented";
 import { AppIcon } from "@/components/ui/Icon";
 import type { DaemonAction } from "@/hooks/useDaemonStatus";
 import {
@@ -48,11 +47,11 @@ interface HomePanelProps {
   accountLoading: boolean;
   staleSharingActive: boolean;
   awaitingConfigStatus: boolean;
-  invalidTarget: boolean;
   deviceReady: boolean;
   config: ConfigDto;
   settingsLoading?: boolean;
   sharingAuthorized: boolean;
+  legacySharingPending: boolean;
   sharingShutdownUnconfirmed: boolean;
   savingConfig: boolean;
   scanning: boolean;
@@ -61,7 +60,6 @@ interface HomePanelProps {
   onStartDaemon: () => void;
   onStopDaemon: () => void;
   onRestartDaemon: () => void;
-  onSwitchMode: (mode: "auto" | "named") => void;
   onQuickToggleSharing: (kind: SharingToggle, enabled: boolean) => void;
   latestActivity?: SyncActivityDto | null;
   onOpenFilesFolder?: () => void;
@@ -110,11 +108,11 @@ export function HomePanel({
   accountLoading,
   staleSharingActive,
   awaitingConfigStatus,
-  invalidTarget,
   deviceReady,
   config,
   settingsLoading = false,
   sharingAuthorized,
+  legacySharingPending,
   sharingShutdownUnconfirmed,
   savingConfig,
   scanning,
@@ -123,7 +121,6 @@ export function HomePanel({
   onStartDaemon,
   onStopDaemon,
   onRestartDaemon,
-  onSwitchMode,
   onQuickToggleSharing,
   latestActivity = null,
   onOpenFilesFolder,
@@ -133,7 +130,6 @@ export function HomePanel({
   const running = Boolean(daemon?.pid) && !daemonUnknown;
   const missingExe = !daemonUnknown && !running && daemon?.daemon_exe_found === false;
   const meta = phaseMeta(daemon?.state ?? "stopped");
-  const mode: "auto" | "named" = config.name !== null ? "named" : "auto";
 
   // Show only actually connected devices (up to 3 bubbles); hide the whole dock when empty.
   const connectedDevices = running ? (daemon?.devices ?? []).slice(0, 3) : [];
@@ -144,7 +140,8 @@ export function HomePanel({
     const configured = config.clipboard && Boolean(config[kind]);
     const authorized = configured && sharingAuthorized;
     // An old daemon can still be sharing, or a saved grant can be waiting for credentials.
-    const active = isSharingActive(kind, daemon, config, sharingAuthorized);
+    const active = (legacySharingPending && kind === "clipboard") ||
+      isSharingActive(kind, daemon, config, sharingAuthorized);
     const awaitingActivation = running && authorized && !live;
     const staleFiles = staleSharingActive && kind === "files" && live && !config.files;
     const pending = daemonUnknown || (configured && !sharingAuthorized) || staleFiles;
@@ -160,19 +157,19 @@ export function HomePanel({
       awaitingActivation,
       pending,
       status,
-      disabled: kind !== "files" && (
-        savingConfig || settingsLoading || (!active && (daemonUnknown || accountLoading || invalidTarget))
-      ),
+      disabled: (legacySharingPending && kind !== "clipboard") || (kind !== "files" && (
+        savingConfig || settingsLoading || (!active && (daemonUnknown || accountLoading))
+      )),
     };
   }
 
   const hasPrivacyRisk = sharingShutdownUnconfirmed || staleSharingActive;
   const privacyWarning = sharingShutdownUnconfirmed
-    ? "无法确认旧后台已停止共享，请手动停止后台或排查控制通道。"
+    ? "无法确认旧共享已停止，请断开连接或排查控制通道。"
     : staleSharingActive
-      ? "后台仍在沿用旧共享配置，请重启或停止后台使其生效。"
+      ? "当前连接仍在沿用旧共享配置，请重新连接或断开连接。"
       : daemonUnknown
-        ? "无法查询后台运行状态，当前共享开关状态可能未与后台同步。"
+        ? "无法查询连接状态，共享开关可能与实际状态不一致。"
         : null;
 
   // Reserve space for the emergency action when both optional rows are visible.
@@ -190,32 +187,31 @@ export function HomePanel({
 
   function connectionSummary(header: boolean) {
     if (accountLoading) return "正在读取账号状态…";
-    if (missingExe) return "未找到 mira 后台程序，无法自动连接";
-    if (!sessionSaved) return header ? "未登录 · 点击扫码授权" : "登录后启动 Mira 自动连接设备";
-    if (daemonUnknown) return header ? "连接状态未知 · 请检查控制通道" : "当前无法读取后台运行状态";
+    if (missingExe) return "未找到 mira 伴生程序，无法自动连接";
+    if (!sessionSaved) return header ? "未登录 · 点击扫码授权" : "登录后自动连接同账号设备";
+    if (daemonUnknown) return header ? "连接状态未知 · 请检查控制通道" : "当前无法读取连接状态";
     if (!daemon) return "正在检查连接状态…";
     if (!running) return header ? "连接已暂停 · 点击下方立即连接" : "互联服务未运行，可手动重新连接";
     if (header) return `${meta.label} · ${daemon.connected_devices ?? 0} 台在线`;
-    return daemon.configured_name
-      ? `目标设备「${daemon.configured_name}」· 自动保活中`
-      : "启动即自动连接 · 关窗保持在线";
+    return "自动发现并连接同账号设备";
   }
 
   function clipboardSummary() {
-    if (sharingShutdownUnconfirmed) return "旧后台停止共享尚未确认";
+    if (legacySharingPending) return "旧共享待迁移 · 可关闭同步撤销授权";
+    if (sharingShutdownUnconfirmed) return "旧共享停止状态待确认";
     if (staleSharingActive) {
-      if (daemonUnknown) return "旧共享状态未知 · 请重试停止";
-      return daemon?.files && !config.files ? "文件共享 · 旧共享仍在运行" : "后台仍在使用旧共享配置";
+      if (daemonUnknown) return "旧共享状态未知 · 请重试断开连接";
+      return daemon?.files && !config.files ? "文件共享 · 旧共享仍在运行" : "仍在使用旧共享配置";
     }
     if (daemonUnknown) return "同步状态未知 · 请检查控制通道";
     if (awaitingConfigStatus) return "正在核验同步状态…";
     if (accountLoading || settingsLoading) return "正在读取同步状态…";
-    if (clipboard.live && !sessionSaved) return "未登录 · 后台仍在同步剪贴板";
+    if (clipboard.live && !sessionSaved) return "未登录 · 剪贴板仍在同步";
     if (!sessionSaved) return "登录后可独立开启剪贴板同步";
     if (clipboard.awaitingActivation) {
       return extensions.some((item) => item.awaitingActivation)
         ? "已开启 · 剪贴板和扩展项待生效"
-        : "已开启 · 等待后台生效";
+        : "已开启 · 等待同步生效";
     }
     if (extensions.some((item) => item.pending)) return "扩展项待授权 · 请按需开启";
     if (extensions.some((item) => item.awaitingActivation)) return "已开启 · 部分扩展项待生效";
@@ -332,15 +328,15 @@ export function HomePanel({
               onClick={onStopDaemon}
               className="mira-pressable shrink-0 cursor-pointer rounded-full bg-amber-800 px-2.5 py-1.5 font-medium text-white disabled:opacity-50 dark:bg-amber-200 dark:text-amber-950"
             >
-              {daemonUnknown ? "重试停止后台" : "停止后台"}
+              {daemonUnknown ? "重试断开连接" : "断开连接"}
             </button>
           )}
         </div>
       )}
 
-      {/* Row 2: Pill Control Card (mirrors HyperOS Performance Mode card) */}
+      {/* Connection status */}
       <section className={`mira-surface rounded-[22px] px-3.5 ${compact ? "py-2" : "py-3.5"}`}>
-        <div className="mb-2.5 flex items-center justify-between gap-2 px-0.5">
+        <div className="flex items-center justify-between gap-2 px-0.5">
           <div className="min-w-0">
             <div className="text-[13px] font-semibold text-[var(--mira-text)]">
               跨设备互联
@@ -361,7 +357,7 @@ export function HomePanel({
           ) : running ? (
             <button
               type="button"
-              title={daemon?.daemon_exe_found === false ? "未找到 mira 后台程序" : "重新连接"}
+              title={daemon?.daemon_exe_found === false ? "未找到 mira 伴生程序" : "重新连接"}
               aria-label="重新连接"
               disabled={savingConfig || isDaemonLaunchDisabled(daemon, daemonBusy)}
               onClick={onRestartDaemon}
@@ -375,7 +371,7 @@ export function HomePanel({
           ) : daemon && !daemonUnknown && (
             <button
               type="button"
-              title={daemon?.daemon_exe_found === false ? "未找到 mira 后台程序" : undefined}
+              title={daemon?.daemon_exe_found === false ? "未找到 mira 伴生程序" : undefined}
               disabled={savingConfig || isDaemonLaunchDisabled(daemon, daemonBusy)}
               onClick={onStartDaemon}
               className="mira-pressable shrink-0 cursor-pointer rounded-full bg-blue-600 px-3 py-2 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-40 dark:bg-blue-500"
@@ -384,16 +380,6 @@ export function HomePanel({
             </button>
           )}
         </div>
-
-        <SlidingSegmented
-          ariaLabel="互联连接模式"
-          value={mode}
-          onChange={onSwitchMode}
-          options={[
-            { value: "auto", label: "自动发现同账号" },
-            { value: "named", label: "仅指定设备" },
-          ]}
-        />
       </section>
 
       {/* Row 3: Jelly-Pop Connected Device Dock (completely hidden when 0 devices connected) */}

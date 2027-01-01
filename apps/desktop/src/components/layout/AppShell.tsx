@@ -8,6 +8,7 @@ import type { NavTab } from "@/types/mira";
 interface AppShellProps {
   activeTab: NavTab;
   onBack: () => void;
+  warning?: ReactNode;
   children: ReactNode;
 }
 
@@ -18,7 +19,7 @@ const SUBPAGE_TITLE: Record<Exclude<NavTab, "home">, string> = {
   doctor: "连接与网络体检",
 };
 
-export function AppShell({ activeTab, onBack, children }: AppShellProps) {
+export function AppShell({ activeTab, onBack, warning, children }: AppShellProps) {
   const isHome = activeTab === "home";
 
   const handleMinimize = () => {
@@ -77,6 +78,8 @@ export function AppShell({ activeTab, onBack, children }: AppShellProps) {
           </button>
         </div>
       </header>
+
+      {warning}
 
       {/* Main Content */}
       <main className="mira-scroll-clean min-h-0 flex-1 overflow-y-auto px-4 pb-4">

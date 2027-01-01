@@ -6,21 +6,37 @@ use crate::{
     state::AppState,
     tray,
 };
-use mira::control::{self, Config, ConfigReadLock, Status};
+use mira::control::{self, ConfigReadLock, Status};
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
-fn snapshot_from(status: Status, daemon_exe_found: bool) -> DaemonSnapshot {
-    let config = Config::load_default().unwrap_or_default();
-    DaemonSnapshot::from_parts(status, daemon_exe_found, &config)
+pub(crate) fn status(state: &AppState) -> std::io::Result<Status> {
+    let status = control::status()?;
+    if status.pid.is_none() {
+        state.verify_stopped_status(mira::service::guard)?;
+    }
+    Ok(status)
 }
 
 #[tauri::command]
-pub async fn daemon_status() -> CommandResult<DaemonSnapshot> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let status = control::status().map_err(CommandError::from)?;
-        let daemon_exe_found = daemon_exe::is_available_cached();
-        Ok(snapshot_from(status, daemon_exe_found))
+pub async fn daemon_status(app: AppHandle) -> CommandResult<DaemonSnapshot> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let failure = state.exit_failure_id();
+        let status = status(&state)?;
+        if status.pid.is_none() && failure.is_some() {
+            let _lifecycle = state.lock_lifecycle();
+            if state.exit_failure_id() == failure {
+                // A missing socket alone cannot resolve an exit warning.
+                let _guard = mira::service::guard()?;
+                state.clear_exit_failure();
+            }
+        }
+        Ok(DaemonSnapshot::from_parts(
+            status,
+            daemon_exe::is_available_cached(),
+            state.exit_failure_id(),
+        ))
     })
     .await
     .map_err(|_| CommandError::new("internal", "后台状态查询任务中断"))?
@@ -28,29 +44,34 @@ pub async fn daemon_status() -> CommandResult<DaemonSnapshot> {
 
 /// Used by both the window and the tray. A newer stop supersedes a queued launch.
 pub(crate) fn launch(state: &AppState, stop_gen: u64, restart: bool) -> CommandResult<Status> {
-    launch_with(state, stop_gen, control::config_path, || {
-        if !restart {
-            let status = control::status()?;
-            if status.pid.is_some() {
-                return Ok(status);
+    launch_with(
+        state,
+        stop_gen,
+        || crate::startup::connection_lock(state, state),
+        || {
+            if !restart {
+                let status = control::status()?;
+                if status.pid.is_some() {
+                    return Ok(status);
+                }
             }
-        }
-        let exe = daemon_exe::resolve()?;
-        if restart {
-            Ok(control::restart_with(&exe)?)
-        } else {
-            Ok(control::start_with(&exe)?)
-        }
-    })
+            let exe = daemon_exe::resolve()?;
+            if restart {
+                Ok(control::restart_with(&exe)?)
+            } else {
+                Ok(control::start_with(&exe)?)
+            }
+        },
+    )
 }
 
 pub(crate) fn launch_with(
     state: &AppState,
     stop_gen: u64,
-    config_path: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+    prepare: impl FnOnce() -> std::io::Result<ConfigReadLock>,
     connect: impl FnOnce() -> CommandResult<Status>,
 ) -> CommandResult<Status> {
-    if state.stop_generation() != stop_gen {
+    if !state.can_launch(stop_gen) {
         return Err(CommandError::new(
             "superseded",
             "新的断开或登录操作已取消本次连接",
@@ -62,20 +83,29 @@ pub(crate) fn launch_with(
             "扫码登录正在取消并释放网络请求，请稍后再试",
         ));
     }
-    let _read = ConfigReadLock::acquire(&config_path()?)?;
+    let _read = prepare()?;
     let _lifecycle = state.lock_lifecycle();
-    if state.stop_generation() != stop_gen || state.is_login_active() {
+    if !state.can_launch(stop_gen) || state.is_login_active() {
         return Err(CommandError::new(
             "superseded",
             "新的断开或登录操作已取消本次连接",
         ));
     }
-    connect()
+    let status = connect()?;
+    state.clear_exit_failure();
+    Ok(status)
 }
 
 pub(crate) fn stop(state: &AppState) -> std::io::Result<Status> {
     let _lifecycle = state.lock_lifecycle();
-    control::stop()
+    drop(stop_under_lifecycle(state)?);
+    Ok(Status::stopped())
+}
+
+pub(super) fn stop_under_lifecycle(
+    state: &AppState,
+) -> std::io::Result<mira::service::ServiceGuard> {
+    state.confirm_disconnected(control::stop().map(drop), mira::service::acquire_guard)
 }
 
 async fn launch_command(app: AppHandle, restart: bool) -> CommandResult<DaemonSnapshot> {
@@ -85,10 +115,16 @@ async fn launch_command(app: AppHandle, restart: bool) -> CommandResult<DaemonSn
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let status = launch(&handle.state::<AppState>(), stop_gen, restart)?;
-        Ok(snapshot_from(status, daemon_exe::is_available_cached()))
+        Ok(DaemonSnapshot::from_parts(
+            status,
+            daemon_exe::is_available_cached(),
+            handle.state::<AppState>().exit_failure_id(),
+        ))
     })
     .await
     .map_err(|_| CommandError::new("internal", "后台连接任务中断"))?;
+    // Migration can succeed even if launching the companion then fails.
+    let _ = app.emit(tray::STATE_CHANGED_EVENT, ());
     tray::refresh_now(&app);
     result
 }
@@ -105,7 +141,11 @@ pub async fn daemon_stop(app: AppHandle) -> CommandResult<DaemonSnapshot> {
     let result = tauri::async_runtime::spawn_blocking(move || {
         let status = stop(&handle.state::<AppState>())?;
         let daemon_exe_found = daemon_exe::is_available_cached();
-        Ok(snapshot_from(status, daemon_exe_found))
+        Ok(DaemonSnapshot::from_parts(
+            status,
+            daemon_exe_found,
+            handle.state::<AppState>().exit_failure_id(),
+        ))
     })
     .await
     .map_err(|_| CommandError::new("internal", "后台停止任务中断"))?;
@@ -123,6 +163,38 @@ pub async fn daemon_restart(app: AppHandle) -> CommandResult<DaemonSnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_reconnect_invalidates_force_exit_while_holding_lifecycle() {
+        let state = AppState::default();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(state.begin_shutdown());
+        let id = state.abort_shutdown().unwrap();
+        let connecting = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let force = scope.spawn(|| {
+                connecting.wait();
+                state.force_exit_after_failure(id)
+            });
+            launch_with(
+                &state,
+                state.stop_generation(),
+                || ConfigReadLock::acquire(&dir.path().join("config.toml")),
+                || {
+                    connecting.wait();
+                    Ok(Status {
+                        pid: Some(42),
+                        ..Status::stopped()
+                    })
+                },
+            )
+            .unwrap();
+            assert!(!force.join().unwrap());
+        });
+        assert_eq!(state.exit_failure_id(), None);
+        assert!(!state.force_exit_after_failure(id));
+        assert!(state.can_launch(state.stop_generation()));
+    }
 
     #[test]
     fn superseded_launch_leaves_newer_login_request_valid() {

@@ -146,6 +146,33 @@ pub async fn qr_login_start(app: AppHandle, auto_start_daemon: Option<bool>) -> 
     Ok(attempt_id)
 }
 
+pub(crate) fn connect_after_login(
+    state: &AppState,
+    attempt_id: u64,
+    cancel: &AtomicBool,
+    stop_gen: u64,
+    ops: &impl crate::startup::StartupOps,
+    start: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let valid = || !cancel.load(Ordering::Relaxed) && state.can_launch(stop_gen);
+    {
+        // Migration needs daemon.lock. Release only our own login lease, and drop
+        // lifecycle before acquiring a config lock.
+        let _lifecycle = state.lock_lifecycle();
+        if !valid() || !state.release_login_guard_for_daemon(attempt_id) {
+            return Err(io::Error::other("已取消自动连接"));
+        }
+    }
+    let _read = crate::startup::connection_lock(state, ops)?;
+    let _lifecycle = state.lock_lifecycle();
+    if !valid() || !state.is_current_login(attempt_id) {
+        return Err(io::Error::other("已取消自动连接"));
+    }
+    start()?;
+    state.clear_exit_failure();
+    Ok(())
+}
+
 fn run_login_flow(
     app: &AppHandle,
     attempt_id: u64,
@@ -205,18 +232,10 @@ fn run_login_flow(
 
     emit_if_current(app, attempt_id, LoginProgressEvent::StartingDaemon);
     let state = app.state::<AppState>();
-    let start = || -> io::Result<()> {
-        let _read = control::ConfigReadLock::acquire(&control::config_path()?)?;
-        let _lifecycle = state.lock_lifecycle();
-        if cancel.load(Ordering::Relaxed)
-            || state.stop_generation() != stop_gen
-            || !state.release_login_guard_for_daemon(attempt_id)
-        {
-            return Err(io::Error::other("已取消自动连接"));
-        }
+    let result = connect_after_login(&state, attempt_id, cancel, stop_gen, state.inner(), || {
         control::start_with(&daemon_exe::resolve()?).map(|_| ())
-    };
-    match start() {
+    });
+    match result {
         Ok(_) => {
             tray::refresh_now(app);
             emit_if_current(
@@ -235,7 +254,7 @@ fn run_login_flow(
                 attempt_id,
                 LoginProgressEvent::Completed {
                     daemon_started: false,
-                    warning: Some(format!("账号与证书已就绪，但后台自动启动未成功：{error}")),
+                    warning: Some(format!("账号与证书已就绪，但自动连接失败：{error}")),
                 },
             );
         }
@@ -245,6 +264,21 @@ fn run_login_flow(
 #[tauri::command]
 pub fn qr_login_cancel(state: State<'_, AppState>) -> CommandResult<bool> {
     Ok(state.cancel_login())
+}
+
+fn logout_with(
+    state: &AppState,
+    stop_and_lock: impl FnOnce() -> io::Result<std::fs::File>,
+    logout: impl FnOnce() -> io::Result<()>,
+    disable_autostart: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let _lifecycle = state.lock_lifecycle();
+    let _guard = state.confirm_disconnected(Ok(()), stop_and_lock)?;
+    // Clearing certificates can fail after the session has already been removed.
+    let logout_result = logout();
+    let autostart_result = disable_autostart();
+    state.record_autostart_change();
+    logout_result.and(autostart_result)
 }
 
 #[tauri::command]
@@ -261,13 +295,16 @@ pub async fn account_logout(app: AppHandle) -> CommandResult<()> {
                 "扫码登录正在取消并释放网络请求，请稍后再试",
             ));
         }
-        let state = handle.state::<AppState>();
-        let _lifecycle = state.lock_lifecycle();
-        let _ = control::stop();
-        let _guard = service::guard().map_err(CommandError::from)?;
-        account::logout().map_err(CommandError::from)?;
-        control::autostart::disable().map_err(CommandError::from)?;
-        Ok(())
+        logout_with(
+            &handle.state::<AppState>(),
+            || {
+                let _ = control::stop();
+                service::guard()
+            },
+            account::logout,
+            crate::autostart::disable,
+        )
+        .map_err(CommandError::from)
     })
     .await
     .map_err(|_| CommandError::new("internal", "退出登录任务中断"))?;
@@ -278,6 +315,61 @@ pub async fn account_logout(app: AppHandle) -> CommandResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logout_revokes_force_exit_before_cleanup_and_always_attempts_autostart() {
+        for (logout_fails, autostart_fails) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let state = AppState::default();
+            assert!(state.begin_shutdown());
+            let id = state.abort_shutdown().unwrap();
+            let version = state.autostart_version();
+            let mut cleanup_called = false;
+            let result = logout_with(
+                &state,
+                tempfile::tempfile,
+                || {
+                    assert_eq!(state.exit_failure_id(), None);
+                    if logout_fails {
+                        return Err(io::Error::other("certificate cleanup"));
+                    }
+                    Ok(())
+                },
+                || {
+                    cleanup_called = true;
+                    if autostart_fails {
+                        return Err(io::Error::other("autostart cleanup"));
+                    }
+                    Ok(())
+                },
+            );
+            assert!(cleanup_called);
+            assert_eq!(state.autostart_version(), version + 1);
+            assert!(!state.force_exit_after_failure(id));
+            match (logout_fails, autostart_fails) {
+                (true, _) => assert_eq!(result.unwrap_err().to_string(), "certificate cleanup"),
+                (false, true) => assert_eq!(result.unwrap_err().to_string(), "autostart cleanup"),
+                (false, false) => result.unwrap(),
+            }
+        }
+    }
+
+    #[test]
+    fn failed_logout_lock_keeps_exit_warning_and_skips_cleanup() {
+        let state = AppState::default();
+        assert!(state.begin_shutdown());
+        let id = state.abort_shutdown().unwrap();
+        let result = logout_with(
+            &state,
+            || Err(io::ErrorKind::AlreadyExists.into()),
+            || panic!("logout without service lock"),
+            || panic!("cleanup without service lock"),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(state.exit_failure_id(), Some(id));
+        assert_eq!(state.autostart_version(), 0);
+    }
 
     #[test]
     fn qr_matrix_builds_square_binary_grid_without_exposing_url() {

@@ -16,7 +16,6 @@ interface DevicesPageProps {
   discoveryError: string | null;
   lastScannedAt: Date | null;
   onScan: () => void;
-  onSelectTargetDevice: (name: string) => void;
 }
 
 export function DevicesPage({
@@ -27,7 +26,6 @@ export function DevicesPage({
   discoveryError,
   lastScannedAt,
   onScan,
-  onSelectTargetDevice,
 }: DevicesPageProps) {
   const running = Boolean(daemon?.pid) && !daemonUnknown;
   const connectedDevices = running ? (daemon?.devices ?? []) : [];
@@ -68,7 +66,7 @@ export function DevicesPage({
             icon={<AppIcon icon={Wifi} className="h-4 w-4" />}
             title={
               daemonUnknown
-                ? "后台状态未知"
+                ? "连接状态未知"
                 : running
                   ? "等待设备上线"
                   : "连接已暂停"
@@ -143,17 +141,6 @@ export function DevicesPage({
                   key={`disc-${device.name ?? "unnamed"}-${device.device_type}-${idx}`}
                   device={device}
                   badge={<StatusBadge label="已发现" tone="blue" />}
-                  action={
-                    device.name ? (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => onSelectTargetDevice(device.name!)}
-                      >
-                        设为指定
-                      </Button>
-                    ) : undefined
-                  }
                 />
               ))}
             </div>

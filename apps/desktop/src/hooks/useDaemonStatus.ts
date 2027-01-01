@@ -11,6 +11,14 @@ export function useDaemonStatus() {
   const [snapshot, setSnapshot] = useState<DaemonSnapshot | null>(null);
   const [ipcUnknown, setIpcUnknown] = useState(false);
   const [awaitingConfigStatus, setAwaitingConfigStatus] = useState(false);
+  const [exitFailureId, setExitFailureId] = useState<number | null>(null);
+  const latestFailure = useRef(0);
+  const markExitUnconfirmed = useCallback((id: number) => {
+    if (id <= latestFailure.current) return;
+    latestFailure.current = id;
+    setExitFailureId(id);
+  }, []);
+  const clearExitFailure = useCallback(() => setExitFailureId(null), []);
   const configEpoch = useRef(0);
   const configReloadPending = useRef(false);
   const [loading, setLoading] = useState(true);
@@ -56,6 +64,7 @@ export function useDaemonStatus() {
 
     pollInFlight.current = true;
     const seq = ++pollSeq.current;
+    const exitAtStart = latestFailure.current;
     const epoch = actionEpoch.current;
     const configAtStart = configEpoch.current;
     try {
@@ -67,6 +76,16 @@ export function useDaemonStatus() {
         configAtStart === configEpoch.current &&
         seq === pollSeq.current
       ) {
+        // A running process can resolve the warning only if the backend has
+        // invalidated the failure (for example after a tray reconnect).
+        if (next.exit_failure_id != null) {
+          markExitUnconfirmed(next.exit_failure_id);
+        } else if (
+          exitAtStart === latestFailure.current &&
+          (next.pid === null || next.exit_failure_id === null)
+        ) {
+          setExitFailureId(null);
+        }
         if (!configReloadPending.current) setAwaitingConfigStatus(false);
         setSnapshot(next);
         setIpcUnknown(false);
@@ -98,7 +117,7 @@ export function useDaemonStatus() {
         void refresh(true);
       }
     }
-  }, []);
+  }, [markExitUnconfirmed]);
 
   useEffect(() => {
     void refresh(false);
@@ -128,6 +147,7 @@ export function useDaemonStatus() {
       if (actionInFlight.current) return;
       actionInFlight.current = true;
       const epoch = ++actionEpoch.current;
+      const exitAtStart = latestFailure.current;
       const configAtStart = configEpoch.current;
       deferredPollWhileBusy.current = false;
       setBusyAction(action);
@@ -142,6 +162,7 @@ export function useDaemonStatus() {
               ? await daemonService.stop()
               : await daemonService.restart();
         if (mounted.current && epoch === actionEpoch.current) {
+          if (exitAtStart === latestFailure.current) setExitFailureId(null);
           if (
             (action === "stop" && next.pid === null) ||
             (!configReloadPending.current && configAtStart === configEpoch.current)
@@ -201,6 +222,9 @@ export function useDaemonStatus() {
     error,
     clearError,
     refresh: publicRefresh,
+    exitFailureId,
+    clearExitFailure,
+    markExitUnconfirmed,
     beginConfigSync,
     refreshAfterConfig,
     awaitingConfigStatus,

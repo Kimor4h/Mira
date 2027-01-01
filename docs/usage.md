@@ -13,9 +13,11 @@ mira daemon status
 
 登录成功后，Mira 会自动准备互联证书并启动后台。设备暂时离线也可以登录，后台会持续发现局域网内提供 Lyra 服务的设备，并发验证证书和账号。优先尝试新设备，重试时按到期顺序排队。每台设备独立保持连接，断线时单独重试。自动模式最多同时认证 4 台、保持 16 台连接。用 `mira daemon status` 查看在线设备，`--json` 中的 `connected_devices` 是已连接数量，非空时 `devices` 列出名称和类型。名称来自广播，不代表已验证的身份。后台已启动时再次执行 `mira daemon start` 只返回当前状态。
 
-默认在当前用户登录桌面时启动后台。Windows 使用当前用户的 Run 项，Linux 使用 XDG Autostart，需要桌面会话支持。请把可执行文件放在固定位置。使用 `mira login --no-autostart` 仅启动本次后台，或用 `mira login --no-daemon` 只准备会话和证书。这两个选项都会移除 Mira 的桌面自启设置。
+默认执行 `mira login` 会注册当前用户的 CLI 自启，在登录桌面时执行 `mira daemon start`。Windows 使用 Run 项 `MiraLyraDaemon`，Linux 使用 XDG 自启文件 `mira-lyra-daemon.desktop`。请把可执行文件放在固定位置。`mira login --no-autostart` 只启动本次后台，`mira login --no-daemon` 只准备会话和证书。两个选项都会移除 CLI 自启项。
 
-无需重新登录就能管理自启。下列命令仅处理当前用户的自启项，不会启动或停止当前进程。
+[桌面端](desktop.md) 的「桌面自启」运行 `mira-desktop --minimized`，对应 Windows 的 `MiraDesktop` 或 Linux 的 `mira-desktop.desktop`。桌面端会尝试将指向同目录伴生程序的旧 CLI 自启项升级为桌面自启。通过 `PATH` 找到的旧 CLI 自启项也会显示为已启用。手动切换桌面自启或在桌面端退出账号时，会清理指向同目录或 `PATH` 各目录中任一 `mira` 的旧自启项。
+
+下列命令仅管理当前用户的 CLI 自启项，当前进程的运行状态和桌面端自启由各自的入口控制。
 
 ```sh
 mira autostart status
@@ -34,11 +36,13 @@ mira autostart disable
 - Windows 使用 `%APPDATA%\Mira\config.toml`。
 - Linux 使用 `$XDG_CONFIG_HOME/mira/config.toml`，默认在 `~/.config/mira/config.toml`。
 
-**旧配置中的 `name` 会继续限制连接范围。** 如需自动连接所有同账号设备，先检查剪贴板和文件共享权限，再删除整行 `name = "..."`，运行 `mira daemon restart`。不要将名称设为空字符串。要仅连接指定设备，可用 `mira devices` 查询广播全名，在配置中填写 `name`，或首次创建时执行 `mira config init --name "设备广播全名"`。
+**CLI 常驻模式按 `config.toml` 中的 `name` 限制连接范围。** 如需自动连接所有同账号设备，先检查剪贴板和文件共享权限，再删除整行 `name = "..."`，运行 `mira daemon restart`。不要将名称设为空字符串。要仅连接指定设备，可用 `mira devices` 查询广播全名，在配置中填写 `name`，或首次创建时执行 `mira config init --name "设备广播全名"`。
+
+桌面端与 CLI 共用此配置。桌面端在启动、手动连接或扫码后连接时会迁移 `name`，改用同账号自动发现。原先启用剪贴板时会一并关闭共享并清空接收目录设置，需重新授权。若无法确认旧共享已停止，会保留原配置并跳过连接。
 
 ## 前台运行与诊断
 
-同一用户只能运行一个常驻进程。重新登录、前台运行、手动申请证书、短时测试或退出账号前，先执行 `mira daemon stop` 或按 `Ctrl+C` 停止前台进程。停止后台会保留桌面自启设置。
+同一用户只能运行一个常驻进程。重新登录、前台运行、手动申请证书、短时测试或退出账号前，先执行 `mira daemon stop` 或按 `Ctrl+C` 停止前台进程。停止后台会保留自启设置。
 
 ```sh
 mira daemon
@@ -100,4 +104,4 @@ mira daemon --name "设备广播全名" --clipboard
 
 ## 退出账号
 
-停止常驻进程后，运行 `mira logout` 删除本机的会话、设备私钥、证书和桌面自启设置。此操作不会远程撤销证书。再次使用时需要重新登录并申请证书。
+停止常驻进程后，运行 `mira logout` 删除本机的会话、设备私钥、证书和 CLI 自启项。桌面端自启可在桌面设置中关闭。此操作不会远程撤销证书。再次使用时需要重新登录并申请证书。
