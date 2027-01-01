@@ -26,7 +26,7 @@ pub const STATE_CHANGED_EVENT: &str = "mira://state-changed";
 pub const SYNC_ACTIVITY_EVENT: &str = "mira://sync-activity";
 pub const TRAY_FEEDBACK_EVENT: &str = "mira://tray-feedback";
 
-const TRAY_ID: &str = "mira-tray";
+pub(crate) const TRAY_ID: &str = "mira-tray";
 const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
 
 struct TrayControls {
@@ -100,7 +100,8 @@ pub(crate) fn clipboard_change_needed(
             "连接状态未知，请恢复控制通道后再开启同步",
         ));
     }
-    Ok(!known || target != active)
+    // Closing always verifies the service lock, including a seemingly inactive scope.
+    Ok(!target || !active)
 }
 
 static TRAY_CONTROLS: OnceLock<Mutex<TrayControls>> = OnceLock::new();
@@ -132,6 +133,21 @@ pub(crate) fn show_main_window(app: &AppHandle) {
     }
 }
 
+pub(crate) fn notify_exit_cancelled(app: &AppHandle, id: u64) {
+    show_main_window(app);
+    let _ = app.emit(
+        TRAY_FEEDBACK_EVENT,
+        TrayFeedbackDto {
+            tone: "error",
+            title: "退出已取消".into(),
+            detail: "未能确认断开连接，剪贴板可能仍在共享。".into(),
+            sharing_shutdown_unconfirmed: false,
+            exit_shutdown_unconfirmed: true,
+            exit_failure_id: Some(id),
+        },
+    );
+}
+
 fn emit_tray_feedback(
     app: &AppHandle,
     tone: &'static str,
@@ -148,6 +164,8 @@ fn emit_tray_feedback(
             tone,
             title: title.into(),
             detail: detail.into(),
+            exit_shutdown_unconfirmed: false,
+            exit_failure_id: None,
             sharing_shutdown_unconfirmed,
         },
     );
@@ -155,7 +173,7 @@ fn emit_tray_feedback(
 
 fn phase_summary(status: &Status) -> String {
     if status.pid.is_none() {
-        return "后台未运行".into();
+        return "未连接".into();
     }
     match status.state {
         Phase::Connected => {
@@ -173,11 +191,11 @@ fn phase_summary(status: &Status) -> String {
         }
         Phase::Searching => "正在搜索设备".into(),
         Phase::Connecting => "正在认证设备".into(),
-        Phase::Starting => "后台正在启动".into(),
+        Phase::Starting => "正在启动互联".into(),
         Phase::WaitingCredentials => "等待账号凭据就绪".into(),
         Phase::Retry => "等待自动重试".into(),
-        Phase::Stopping => "后台正在停止".into(),
-        Phase::Stopped => "后台未运行".into(),
+        Phase::Stopping => "正在断开连接".into(),
+        Phase::Stopped => "未连接".into(),
     }
 }
 
@@ -191,18 +209,19 @@ pub(crate) fn is_clipboard_active(
 ) -> bool {
     let live = status.is_some_and(|st| st.pid.is_some() && st.clipboard);
     let authorized = config.clipboard && sharing_authorized;
-    live || authorized
+    live || authorized || (config.name.is_some() && config.clipboard)
 }
 
 fn compute_visual_state(
     status: Option<&Status>,
     config: &Config,
     sharing_authorized: bool,
+    fingerprint: Option<[u8; 32]>,
     notifications_enabled: bool,
 ) -> TrayVisualState {
     let (daemon_running, summary) = match status {
         Some(st) => (st.pid.is_some(), phase_summary(st)),
-        None => (false, "后台状态未知".into()),
+        None => (false, "连接状态未知".into()),
     };
     let clipboard_active = is_clipboard_active(status, config, sharing_authorized);
 
@@ -221,7 +240,12 @@ fn compute_visual_state(
     TrayVisualState {
         tooltip,
         header_text,
-        config_revision: config.revision(sharing_authorized).ok(),
+        config_revision: commands::config::desktop_revision(
+            config,
+            sharing_authorized,
+            fingerprint,
+        )
+        .ok(),
         status_known: status.is_some(),
         daemon_running,
         clipboard_active,
@@ -232,7 +256,7 @@ fn compute_visual_state(
 
 fn connection_label(running: bool) -> &'static str {
     if running {
-        "断开后台连接"
+        "断开连接"
     } else {
         "立即连接设备"
     }
@@ -290,37 +314,65 @@ pub fn refresh_now(_app: &AppHandle) {
     }
 }
 
-fn tray_config() -> std::io::Result<(Config, bool)> {
+fn tray_config() -> std::io::Result<(Config, bool, Option<[u8; 32]>)> {
     let path = control::config_path()?;
     let _read = control::ConfigReadLock::acquire(&path)?;
-    let config = Config::load(&path)?;
-    let authorized = control::is_config_authorized(&config)?;
-    Ok((config, authorized))
+    let config = crate::startup::read_config(&path)?;
+    let fingerprint = mira::account::cert::account_fingerprint()?;
+    let authorized = fingerprint.is_some() && control::is_config_authorized(&config)?;
+    Ok((config, authorized, fingerprint))
 }
 
 /// Starts a single wakeable background monitor thread that keeps the dynamic tray synchronized
 /// and forwards new daemon sync events to the frontend for in-app Toast feedback.
-pub fn start_monitor(app: AppHandle) {
+pub fn start_monitor(app: AppHandle) -> std::io::Result<()> {
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     if MONITOR_WAKE.set(tx).is_err() {
-        return;
+        return Ok(());
     }
 
-    let _ = thread::Builder::new()
+    thread::Builder::new()
         .name("mira-tray-monitor".into())
         .spawn(move || {
             let mut monitor = notify::ActivityMonitor::default();
+            #[cfg(target_os = "linux")]
+            let mut first_probe = true;
             loop {
-                let status = control::status().ok();
+                #[cfg(target_os = "linux")]
+                {
+                    let available = host_registered() && app.tray_by_id(TRAY_ID).is_some();
+                    update_host(
+                        &app.state::<AppState>(),
+                        available,
+                        first_probe,
+                        || {
+                            let _ = app.emit(STATE_CHANGED_EVENT, ());
+                        },
+                        || {
+                            let handle = app.clone();
+                            let _ = app.run_on_main_thread(move || {
+                                if handle
+                                    .get_webview_window("main")
+                                    .is_some_and(|window| !window.is_visible().unwrap_or(false))
+                                {
+                                    show_main_window(&handle);
+                                }
+                            });
+                        },
+                    );
+                    first_probe = false;
+                }
+                let status = commands::daemon::status(&app.state::<AppState>()).ok();
                 let snapshot = tray_config();
                 let config_known = snapshot.is_ok();
-                let (config, sharing_authorized) = snapshot.unwrap_or_default();
+                let (config, sharing_authorized, fingerprint) = snapshot.unwrap_or_default();
                 let notifications_enabled = app.state::<AppState>().notifications_enabled();
 
                 let mut visual = compute_visual_state(
                     status.as_ref(),
                     &config,
                     sharing_authorized,
+                    fingerprint,
                     notifications_enabled,
                 );
                 if !config_known {
@@ -348,10 +400,53 @@ pub fn start_monitor(app: AppHandle) {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-        });
+        })?;
+    Ok(())
 }
 
-pub fn setup(app: &App) -> tauri::Result<()> {
+#[cfg(any(target_os = "linux", test))]
+fn update_host(
+    state: &AppState,
+    available: bool,
+    first_probe: bool,
+    notify: impl FnOnce(),
+    restore_if_hidden: impl FnOnce(),
+) {
+    let changed = state.tray_available() != available;
+    if changed {
+        state.set_tray_available(available);
+        notify();
+    }
+    if !available && (first_probe || changed) {
+        restore_if_hidden();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_registered() -> bool {
+    use dbus::blocking::{Connection, stdintf::org_freedesktop_dbus::Properties};
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    Connection::new_session()
+        .and_then(|bus| {
+            bus.with_proxy(
+                WATCHER,
+                "/StatusNotifierWatcher",
+                Duration::from_millis(500),
+            )
+            .get::<bool>(WATCHER, "IsStatusNotifierHostRegistered")
+        })
+        .unwrap_or(false)
+}
+
+fn try_create_tray(create: impl FnOnce() -> bool) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(create)).unwrap_or(false)
+}
+
+pub(crate) fn try_setup(app: &App) -> bool {
+    try_create_tray(|| setup(app).is_ok() && app.tray_by_id(TRAY_ID).is_some())
+}
+
+fn setup(app: &App) -> tauri::Result<()> {
     let status_header = MenuItem::with_id(
         app,
         "status_header",
@@ -390,14 +485,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit_ui = MenuItem::with_id(
-        app,
-        "quit_ui",
-        "仅退出控制窗口（后台继续运行）",
-        true,
-        None::<&str>,
-    )?;
-    let quit_all = MenuItem::with_id(app, "quit_all", "停止后台并退出", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 Mira", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -410,8 +498,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
             &open_files_dir,
             &toggle_notifications,
             &sep2,
-            &quit_ui,
-            &quit_all,
+            &quit,
         ],
     )?;
 
@@ -460,11 +547,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                     let result = if intent.daemon_target {
                         commands::daemon::launch(&state, stop_gen, false)
                     } else {
-                        let _lifecycle = state.lock_lifecycle();
-                        match control::status() {
-                            Ok(status) if status.pid.is_none() => Ok(status),
-                            _ => control::stop().map_err(CommandError::from),
-                        }
+                        commands::daemon::stop(&state).map_err(CommandError::from)
                     };
                     if let Err(error) = result {
                         emit_tray_feedback(
@@ -473,7 +556,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                             if intent.daemon_target {
                                 "连接设备失败"
                             } else {
-                                "断开后台连接失败"
+                                "断开连接失败"
                             },
                             error.message,
                             false,
@@ -510,7 +593,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                                     "error",
                                     "共享关闭尚未确认",
                                     result.warning.unwrap_or_else(|| {
-                                        "无法确认旧后台已停止共享，请手动检查后台进程。".into()
+                                        "无法确认旧共享已停止，请重试断开连接。".into()
                                     }),
                                     true,
                                 );
@@ -572,8 +655,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                 thread::spawn(move || {
                     let _guard = guard;
                     let state = handle.state::<AppState>();
-                    let next = !state.notifications_enabled();
-                    if let Err(error) = state.set_notifications_enabled(next) {
+                    if let Err(error) = state.toggle_notifications() {
                         eprintln!("mira-desktop: tray toggle_notifications failed: {error}");
                         emit_tray_feedback(
                             &handle,
@@ -587,22 +669,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
                     refresh_now(&handle);
                 });
             }
-            "quit_ui" => {
-                app.exit(0);
-            }
-            "quit_all" => {
-                app.state::<AppState>().record_manual_stop();
-                let handle = app.clone();
-                thread::spawn(move || {
-                    let _ = handle
-                        .state::<AppState>()
-                        .cancel_and_wait_login_idle(Duration::from_secs(2));
-                    if let Err(error) = commands::daemon::stop(&handle.state::<AppState>()) {
-                        eprintln!("mira-desktop: failed to stop daemon during quit_all: {error}");
-                    }
-                    handle.exit(0);
-                });
-            }
+            "quit" => crate::shutdown_and_exit(app.clone()),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -630,6 +697,37 @@ mod tests {
     use mira::Device;
 
     #[test]
+    fn missing_tray_library_falls_back_to_a_visible_window() {
+        assert!(!try_create_tray(|| panic!("missing indicator library")));
+        assert!(!try_create_tray(|| false));
+        assert!(try_create_tray(|| true));
+    }
+
+    #[test]
+    fn host_loss_notifies_and_restores_hidden_window_once() {
+        let state = AppState::default();
+        let mut notifications = 0;
+        let mut restores = 0;
+        for (first, available, expected) in [
+            (true, false, (0, 1)),
+            (false, true, (1, 1)),
+            (false, false, (2, 2)),
+            (false, false, (2, 2)),
+            (false, true, (3, 2)),
+        ] {
+            update_host(
+                &state,
+                available,
+                first,
+                || notifications += 1,
+                || restores += 1,
+            );
+            assert_eq!(state.tray_available(), available);
+            assert_eq!((notifications, restores), expected);
+        }
+    }
+
+    #[test]
     fn displayed_targets_do_not_flip_when_live_state_changes() {
         let running = Status {
             pid: Some(9),
@@ -637,22 +735,31 @@ mod tests {
             ..Status::stopped()
         };
         let config = Config::default();
-        let close =
-            TrayIntent::from_visual(&compute_visual_state(Some(&running), &config, false, true));
+        let close = TrayIntent::from_visual(&compute_visual_state(
+            Some(&running),
+            &config,
+            false,
+            Some([1; 32]),
+            true,
+        ));
         assert!(!close.daemon_target);
         let target = close.clipboard_action().unwrap();
         assert!(!target);
-        assert!(!clipboard_change_needed(target, true, false).unwrap());
+        assert!(clipboard_change_needed(target, true, false).unwrap());
         assert!(clipboard_change_needed(target, false, false).unwrap());
 
         let open = TrayIntent::from_visual(&compute_visual_state(
             Some(&Status::stopped()),
             &config,
             false,
+            Some([1; 32]),
             true,
         ));
         assert!(open.daemon_target);
-        assert_eq!(open.config_revision, Some(config.revision(false).unwrap()));
+        assert_eq!(
+            open.config_revision,
+            Some(commands::config::desktop_revision(&config, false, Some([1; 32])).unwrap())
+        );
         let target = open.clipboard_action().unwrap();
         assert!(target);
         assert!(!clipboard_change_needed(target, true, true).unwrap());
@@ -665,9 +772,24 @@ mod tests {
             clipboard: true,
             ..Config::default()
         };
-        let open = TrayIntent::from_visual(&compute_visual_state(None, &config, false, true));
-        let close = TrayIntent::from_visual(&compute_visual_state(None, &config, true, true));
-        assert_eq!(close.config_revision, Some(config.revision(true).unwrap()));
+        let open = TrayIntent::from_visual(&compute_visual_state(
+            None,
+            &config,
+            false,
+            Some([1; 32]),
+            true,
+        ));
+        let close = TrayIntent::from_visual(&compute_visual_state(
+            None,
+            &config,
+            true,
+            Some([1; 32]),
+            true,
+        ));
+        assert_eq!(
+            close.config_revision,
+            Some(commands::config::desktop_revision(&config, true, Some([1; 32])).unwrap())
+        );
         assert_ne!(open.config_revision, close.config_revision);
         assert!(open.clipboard_action().is_err());
         assert!(!close.clipboard_action().unwrap());
@@ -677,10 +799,10 @@ mod tests {
     fn tray_visual_state_reflects_connected_devices_and_clipboard() {
         let mut status = Status::stopped();
         let config = Config::default();
-        let stopped = compute_visual_state(Some(&status), &config, false, true);
+        let stopped = compute_visual_state(Some(&status), &config, false, Some([1; 32]), true);
         assert!(!stopped.daemon_running);
         assert_eq!(connection_label(stopped.daemon_running), "立即连接设备");
-        assert_eq!(stopped.header_text, "后台未运行");
+        assert_eq!(stopped.header_text, "未连接");
         assert!(!stopped.clipboard_active);
 
         status.pid = Some(99);
@@ -691,9 +813,9 @@ mod tests {
             name: Some("Xiaomi 15 Pro".into()),
             device_type: 1,
         });
-        let connected = compute_visual_state(Some(&status), &config, false, false);
+        let connected = compute_visual_state(Some(&status), &config, false, Some([1; 32]), false);
         assert!(connected.daemon_running);
-        assert_eq!(connection_label(connected.daemon_running), "断开后台连接");
+        assert_eq!(connection_label(connected.daemon_running), "断开连接");
         assert!(connected.clipboard_active);
         assert!(!connected.notifications_enabled);
         assert_eq!(connected.header_text, "已连接 · Xiaomi 15 Pro · 剪贴板已开");
@@ -715,20 +837,21 @@ mod tests {
             clipboard: true,
             ..Config::default()
         };
-        let waiting = compute_visual_state(Some(&status), &config, true, true);
+        let waiting = compute_visual_state(Some(&status), &config, true, Some([1; 32]), true);
         assert!(waiting.daemon_running);
         assert!(waiting.clipboard_active);
         assert_eq!(waiting.header_text, "等待账号凭据就绪 · 剪贴板待生效");
 
-        let stopped = compute_visual_state(Some(&Status::stopped()), &config, true, true);
+        let stopped =
+            compute_visual_state(Some(&Status::stopped()), &config, true, Some([1; 32]), true);
         assert!(stopped.clipboard_active);
-        assert_eq!(stopped.header_text, "后台未运行 · 剪贴板已授权");
+        assert_eq!(stopped.header_text, "未连接 · 剪贴板已授权");
 
-        let unknown = compute_visual_state(None, &config, true, true);
+        let unknown = compute_visual_state(None, &config, true, Some([1; 32]), true);
         assert!(unknown.clipboard_active);
-        assert_eq!(unknown.header_text, "后台状态未知 · 剪贴板状态未知");
+        assert_eq!(unknown.header_text, "连接状态未知 · 剪贴板状态未知");
 
-        let unauthorized = compute_visual_state(Some(&status), &config, false, true);
+        let unauthorized = compute_visual_state(Some(&status), &config, false, Some([1; 32]), true);
         assert!(!unauthorized.clipboard_active);
         assert_eq!(unauthorized.header_text, "等待账号凭据就绪");
     }

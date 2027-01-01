@@ -42,6 +42,8 @@ pub struct TrayFeedbackDto {
     pub tone: &'static str,
     pub title: String,
     pub detail: String,
+    pub exit_shutdown_unconfirmed: bool,
+    pub exit_failure_id: Option<u64>,
     pub sharing_shutdown_unconfirmed: bool,
 }
 
@@ -58,6 +60,7 @@ impl From<SyncActivity> for SyncActivityDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DaemonSnapshot {
+    pub exit_failure_id: Option<u64>,
     pub pid: Option<u32>,
     pub state: Phase,
     pub connected_devices: usize,
@@ -68,13 +71,17 @@ pub struct DaemonSnapshot {
     pub images: bool,
     pub files: bool,
     pub daemon_exe_found: bool,
-    pub configured_name: Option<String>,
     pub activities: Vec<SyncActivityDto>,
 }
 
 impl DaemonSnapshot {
-    pub fn from_parts(status: Status, daemon_exe_found: bool, config: &Config) -> Self {
+    pub fn from_parts(
+        status: Status,
+        daemon_exe_found: bool,
+        exit_failure_id: Option<u64>,
+    ) -> Self {
         Self {
+            exit_failure_id,
             pid: status.pid,
             state: status.state,
             connected_devices: status.connected_devices,
@@ -85,7 +92,6 @@ impl DaemonSnapshot {
             images: status.images,
             files: status.files,
             daemon_exe_found,
-            configured_name: config.name.clone(),
             activities: status
                 .activities
                 .into_iter()
@@ -210,7 +216,6 @@ pub enum SaveMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigDto {
-    pub name: Option<String>,
     pub idle_timeout: u64,
     pub clipboard: bool,
     pub long_text: bool,
@@ -221,7 +226,6 @@ pub struct ConfigDto {
 impl From<&Config> for ConfigDto {
     fn from(config: &Config) -> Self {
         Self {
-            name: config.name.clone(),
             idle_timeout: config.idle_timeout,
             clipboard: config.clipboard,
             long_text: config.long_text,
@@ -236,10 +240,6 @@ impl From<&Config> for ConfigDto {
 
 impl ConfigDto {
     pub fn into_config(self) -> Config {
-        let name = self
-            .name
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
         // Preserve filesystem paths verbatim (e.g. trailing spaces on Linux).
         // Only treat an empty string as "unset".
         let files = self
@@ -247,7 +247,7 @@ impl ConfigDto {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
         Config {
-            name,
+            name: None,
             idle_timeout: self.idle_timeout,
             clipboard: self.clipboard,
             long_text: self.long_text,
@@ -258,7 +258,16 @@ impl ConfigDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PreferenceUpdateDto {
+    pub enabled: bool,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SettingsSnapshotDto {
+    pub preferences_version: u64,
+    pub autostart_version: u64,
+    pub legacy_migration_pending: bool,
     pub config: ConfigDto,
     pub config_revision: String,
     pub config_path: String,
@@ -280,6 +289,8 @@ pub struct SaveConfigInput {
     pub mode: SaveMode,
     #[serde(default)]
     pub restart_daemon: bool,
+    #[serde(default)]
+    pub revoke_sharing: bool,
 }
 
 fn default_save_mode() -> SaveMode {

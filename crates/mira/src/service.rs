@@ -85,6 +85,14 @@ pub fn guard() -> io::Result<File> {
     lock(&home.join(".mira"))
 }
 
+/// Exclusive ownership of daemon.lock for a transaction that also updates sharing.
+#[must_use = "keep the guard alive for the entire transaction"]
+pub struct ServiceGuard(#[allow(dead_code, reason = "the file owns the OS lock until drop")] File);
+
+pub fn acquire_guard() -> io::Result<ServiceGuard> {
+    guard().map(ServiceGuard)
+}
+
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {

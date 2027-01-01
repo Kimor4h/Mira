@@ -274,7 +274,7 @@ export function AccountPage({
                 ? "正在请求登录二维码..."
                 : loginEvent?.stage === "enrolling"
                   ? "扫码成功，正在签发本机证书..."
-                  : "证书就绪，正在启动后台服务..."}
+                  : "证书就绪，正在连接设备…"}
             </p>
             {requesting && (
               <Button variant="ghost" size="sm" onClick={onCancelLogin}>
@@ -286,12 +286,12 @@ export function AccountPage({
           <div className="space-y-3">
             <div className="mira-surface-subtle flex items-center justify-between gap-3 rounded-xl px-3 py-2.5">
               <span className="text-xs text-[var(--mira-text-secondary)]">
-                扫码签发证书后自动启动后台
+                扫码登录成功后自动连接设备
               </span>
               <InkSwitch
                 checked={autoStartDaemon}
                 onChange={onAutoStartDaemonChange}
-                label="扫码签发证书后自动启动后台"
+                label="扫码登录成功后自动连接设备"
               />
             </div>
             <Button

@@ -10,6 +10,8 @@ export const SYNC_ACTIVITY_EVENT = "mira://sync-activity";
 export const TRAY_FEEDBACK_EVENT = "mira://tray-feedback";
 
 export const daemonService = {
+  forceExitDesktop: (expectedFailureId: number) =>
+    invokeCommand<void>("force_exit_desktop", { expectedFailureId }),
   status: () => invokeCommand<DaemonSnapshot>("daemon_status"),
   start: () => invokeCommand<DaemonSnapshot>("daemon_start"),
   stop: () => invokeCommand<DaemonSnapshot>("daemon_stop"),

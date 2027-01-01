@@ -139,7 +139,7 @@ fn build_checks(input: &DoctorInputs<'_>) -> Vec<DoctorCheckItem> {
             id: "daemon_exe",
             title: "Mira 后台核心程序",
             status: "ok",
-            summary: "已定位伴生 mira 后台程序，桌面端可正常启停与管理自启。".into(),
+            summary: "已找到伴生程序 mira，可用于连接设备。".into(),
         }
     } else {
         DoctorCheckItem {
@@ -401,6 +401,7 @@ mod tests {
 
         assert_eq!(checks[1].status, "ok");
         assert_eq!(checks[2].status, "ok");
+        assert!(!checks[2].summary.contains("自启"));
         assert_eq!(checks[3].status, "ok");
         assert_eq!(checks[4].status, "warn");
     }

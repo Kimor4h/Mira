@@ -43,10 +43,13 @@ export interface TrayFeedbackDto {
   tone: "success" | "error" | "info";
   title: string;
   detail: string;
+  exit_shutdown_unconfirmed?: boolean;
+  exit_failure_id?: number | null;
   sharing_shutdown_unconfirmed: boolean;
 }
 
 export interface DaemonSnapshot {
+  exit_failure_id?: number | null;
   pid: number | null;
   state: DaemonPhase;
   connected_devices: number;
@@ -57,7 +60,6 @@ export interface DaemonSnapshot {
   images: boolean;
   files: boolean;
   daemon_exe_found: boolean;
-  configured_name: string | null;
   activities?: SyncActivityDto[];
 }
 
@@ -117,7 +119,6 @@ export type DaemonRuntimeState = "stopped" | "running" | "unknown";
 export type SaveMode = "save_only" | "shrink_consent" | "explicit_consent";
 
 export interface ConfigDto {
-  name: string | null;
   idle_timeout: number;
   clipboard: boolean;
   long_text: boolean;
@@ -125,7 +126,15 @@ export interface ConfigDto {
   files: string | null;
 }
 
+export interface PreferenceUpdateDto {
+  enabled: boolean;
+  version: number;
+}
+
 export interface SettingsSnapshotDto {
+  preferences_version: number;
+  autostart_version: number;
+  legacy_migration_pending: boolean;
   config: ConfigDto;
   config_revision: string;
   config_path: string;
@@ -144,6 +153,7 @@ export interface SaveConfigInput {
   expected_revision: string;
   mode: SaveMode;
   restart_daemon: boolean;
+  revoke_sharing?: boolean;
 }
 
 export interface SaveConfigResultDto {
@@ -166,15 +176,10 @@ export interface DoctorReportDto {
 }
 
 export function sameSharingScope(a: ConfigDto, b: ConfigDto): boolean {
-  const normName = (value: string | null) => {
-    const trimmed = value?.trim() ?? "";
-    return trimmed.length > 0 ? trimmed : null;
-  };
   // Preserve exact filesystem path characters (e.g. trailing spaces on Linux).
   const normPath = (value: string | null) =>
     value && value.length > 0 ? value : null;
   return (
-    normName(a.name) === normName(b.name) &&
     a.clipboard === b.clipboard &&
     a.long_text === b.long_text &&
     a.images === b.images &&

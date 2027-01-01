@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/Button";
+import { extractErrorMessage } from "@/services/bridge";
 import { AppShell } from "@/components/layout/AppShell";
 import { ToastStack } from "@/components/motion/ToastStack";
 import { useDaemonStatus } from "@/hooks/useDaemonStatus";
@@ -22,6 +24,52 @@ import {
 } from "@/types/mira";
 
 const MOTION_STORAGE_KEY = "mira.desktop.reduced_motion";
+
+function ExitWarning({ failureId, busy, onRetry }: {
+  failureId: number;
+  busy: boolean;
+  onRetry: () => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [exiting, setExiting] = useState(false);
+  const [error, setError] = useState("");
+
+  const forceExit = async () => {
+    setExiting(true);
+    try {
+      await daemonService.forceExitDesktop(failureId);
+    } catch (err) {
+      setError(extractErrorMessage(err));
+      setExiting(false);
+      setConfirming(false);
+    }
+  };
+
+  return (
+    <section role="alert" className="mx-4 mb-2 shrink-0 space-y-2 rounded-xl bg-amber-500/10 p-3 text-xs leading-5 text-amber-900 dark:text-amber-200">
+      <strong>退出已取消，无法确认连接已断开</strong>
+      <p>
+        {confirming
+          ? "仅退出桌面端后，设备可能仍在连接并共享剪贴板。确认退出吗？"
+          : "互联服务可能仍在共享剪贴板。若在终端运行了 mira daemon，请先按 Ctrl+C 停止。"}
+      </p>
+      {error && <p>{error}</p>}
+      <div className="flex flex-wrap gap-2">
+        {confirming ? (
+          <>
+            <Button size="sm" disabled={exiting} onClick={() => setConfirming(false)}>取消</Button>
+            <Button size="sm" variant="danger" disabled={exiting || busy} onClick={forceExit}>确认仅退出桌面端</Button>
+          </>
+        ) : (
+          <>
+            <Button size="sm" variant="primary" disabled={busy} onClick={onRetry}>重试断开连接</Button>
+            <Button size="sm" onClick={() => setConfirming(true)}>仍要退出桌面端</Button>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("home");
@@ -144,47 +192,6 @@ export function App() {
     }, 700);
   }, [daemon.snapshot]);
 
-  const knownDevices = useMemo(() => {
-    return [
-      ...(daemon.snapshot?.devices ?? []),
-      ...(discovery.report?.devices ?? []),
-      ...(doctor.report?.discovery.devices ?? []),
-    ];
-  }, [
-    daemon.snapshot?.devices,
-    discovery.report?.devices,
-    doctor.report?.discovery.devices,
-  ]);
-
-  const handleSelectTargetDevice = useCallback(
-    (name: string) => {
-      settings.updateDraft({ name });
-      setActiveTab("settings");
-      toasts.push(
-        "info",
-        "已预填目标设备",
-        `已将「${name}」填入配置，请在设置页核对后保存。`,
-      );
-    },
-    [settings.updateDraft, toasts.push],
-  );
-
-  const handleSwitchMode = useCallback(
-    (mode: "auto" | "named") => {
-      if (mode === "auto") {
-        settings.updateDraft({ name: null });
-      } else {
-        const suggested =
-          settings.draft.name ??
-          knownDevices.find((d) => d.name?.trim())?.name?.trim() ??
-          "";
-        settings.updateDraft({ name: suggested });
-      }
-      setActiveTab("settings");
-    },
-    [knownDevices, settings],
-  );
-
   const handleQuickToggleSharing = (kind: SharingToggle, enabled: boolean) => {
     void settings.applySharingPatch({ [kind]: enabled }, sessionSaved);
   };
@@ -220,8 +227,7 @@ export function App() {
       .onStateChanged(async () => {
         if (!active) return;
         daemon.beginConfigSync();
-        const next = await settings.reload({ preserveConnectionDraft: true });
-        if (active && next !== null) daemon.refreshAfterConfig();
+        await settings.reload({ preserveConnectionDraft: true, syncDaemon: true });
       })
       .then((fn) => {
         if (active) unlistenState = fn;
@@ -253,6 +259,10 @@ export function App() {
     void daemonService
       .onTrayFeedback((feedback) => {
         if (!active) return;
+        if (feedback.exit_shutdown_unconfirmed && feedback.exit_failure_id != null) {
+          daemon.markExitUnconfirmed(feedback.exit_failure_id);
+          return;
+        }
         if (feedback.sharing_shutdown_unconfirmed) {
           daemon.beginConfigSync();
           settings.markSharingShutdownUnconfirmed();
@@ -273,8 +283,8 @@ export function App() {
     };
   }, [
     daemon.beginConfigSync,
+    daemon.markExitUnconfirmed,
     daemon.refresh,
-    daemon.refreshAfterConfig,
     settings.markSharingShutdownUnconfirmed,
     settings.reload,
     toasts.push,
@@ -309,13 +319,24 @@ export function App() {
 
   useEffect(() => {
     if (daemon.error) {
-      toasts.push("error", "后台控制失败", daemon.error);
+      toasts.push("error", "连接操作失败", daemon.error);
     }
   }, [daemon.error, toasts.push]);
 
   return (
     <>
-      <AppShell activeTab={activeTab} onBack={() => setActiveTab("home")}>
+      <AppShell
+        activeTab={activeTab}
+        onBack={() => setActiveTab("home")}
+        warning={daemon.exitFailureId !== null && (
+          <ExitWarning
+            key={daemon.exitFailureId}
+            failureId={daemon.exitFailureId}
+            busy={daemon.busyAction !== null}
+            onRetry={daemon.stop}
+          />
+        )}
+      >
         {activeTab === "home" && (
           <HomePanel
             daemon={daemon.snapshot}
@@ -325,11 +346,11 @@ export function App() {
             accountLoading={account.loading}
             staleSharingActive={staleSharingActive}
             awaitingConfigStatus={daemon.awaitingConfigStatus}
-            invalidTarget={settings.invalidTarget}
             deviceReady={deviceReady}
             config={settings.snapshot?.config ?? settings.draft}
             settingsLoading={settings.loading || settings.snapshot === null}
             sharingAuthorized={Boolean(settings.snapshot?.sharing_authorized)}
+            legacySharingPending={settings.legacySharingPending}
             sharingShutdownUnconfirmed={settings.sharingShutdownUnconfirmed}
             savingConfig={settings.saving}
             scanning={discovery.scanning}
@@ -338,7 +359,6 @@ export function App() {
             onStartDaemon={daemon.start}
             onStopDaemon={daemon.stop}
             onRestartDaemon={() => void daemon.restart()}
-            onSwitchMode={handleSwitchMode}
             onQuickToggleSharing={handleQuickToggleSharing}
             latestActivity={latestActivity}
             onOpenFilesFolder={() => void settings.openFilesFolder()}
@@ -356,7 +376,6 @@ export function App() {
             discoveryError={discovery.error}
             lastScannedAt={discovery.lastScannedAt}
             onScan={() => void discovery.scan(5)}
-            onSelectTargetDevice={handleSelectTargetDevice}
           />
         )}
 
@@ -378,7 +397,10 @@ export function App() {
             onStopDaemon={daemon.stop}
             error={account.error}
             notice={account.notice}
-            onStartLogin={(autoStart) => void account.startLogin(autoStart)}
+            onStartLogin={(autoStart) => {
+              daemon.clearExitFailure();
+              void account.startLogin(autoStart);
+            }}
             onCancelLogin={() => void account.cancelLogin()}
             onCheckCert={() => void account.checkCert()}
             onEnrollCert={() => void account.enrollCert()}
@@ -390,10 +412,11 @@ export function App() {
           <SettingsPage
             snapshot={settings.snapshot}
             draft={settings.draft}
+            legacySharingPending={settings.legacySharingPending}
+            onStopDaemon={daemon.stop}
+            daemonBusy={daemon.busyAction !== null}
             daemon={daemon.snapshot}
             daemonUnknown={daemonUnknown}
-            hasUnsavedTargetChange={settings.hasUnsavedTargetChange}
-            invalidTarget={settings.invalidTarget}
             staleSharingActive={staleSharingActive}
             awaitingConfigStatus={daemon.awaitingConfigStatus}
             sessionSaved={sessionSaved}
@@ -402,7 +425,6 @@ export function App() {
             pickingFolder={settings.pickingFolder}
             togglingAutostart={settings.togglingAutostart}
             error={settings.error}
-            knownDevices={knownDevices}
             theme={theme}
             reducedMotion={reducedMotion}
             onThemeChange={setTheme}

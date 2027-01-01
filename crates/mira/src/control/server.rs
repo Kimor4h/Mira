@@ -142,7 +142,21 @@ pub(super) fn serve_control(
     }
 }
 
+// Called with daemon.lock held. The launcher can still own config.lock while
+// waiting for the control endpoint, so only read the atomically replaced file.
+fn ready_with_config(
+    path: &Path,
+    expected: &Config,
+    bind: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if Config::load(path)? != *expected {
+        return Err(io::Error::other("启动期间配置已变更，请重试"));
+    }
+    bind()
+}
+
 pub(super) fn serve(config: Config, dir: &Path) -> io::Result<()> {
+    let path = super::config_path()?;
     let stop = Arc::new(AtomicBool::new(false));
     let status = Arc::new(Mutex::new(Status {
         pid: Some(std::process::id()),
@@ -168,17 +182,20 @@ pub(super) fn serve(config: Config, dir: &Path) -> io::Result<()> {
         Duration::from_secs(config.idle_timeout),
         options,
         &stop,
-        move || {
-            let token = Arc::new(create_token(&ready_dir)?);
-            let listener = listen(&ready_dir)?;
-            thread::Builder::new()
-                .name("mira-control".into())
-                .spawn(move || {
-                    if serve_control(listener, ready_status, ready_stop.clone(), token).is_err() {
-                        ready_stop.store(true, Ordering::Relaxed);
-                    }
-                })?;
-            Ok(())
+        || {
+            ready_with_config(&path, &config, move || {
+                let token = Arc::new(create_token(&ready_dir)?);
+                let listener = listen(&ready_dir)?;
+                thread::Builder::new()
+                    .name("mira-control".into())
+                    .spawn(move || {
+                        if serve_control(listener, ready_status, ready_stop.clone(), token).is_err()
+                        {
+                            ready_stop.store(true, Ordering::Relaxed);
+                        }
+                    })?;
+                Ok(())
+            })
         },
         |event| {
             if let Event::Online { devices } = event {
@@ -234,4 +251,41 @@ pub(super) fn serve(config: Config, dir: &Path) -> io::Result<()> {
             Ok(())
         },
     )
+}
+
+#[test]
+fn migration_between_initial_read_and_service_lock_prevents_binding() {
+    use std::{fs::File, sync::Barrier};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let service_path = root.path().join("daemon.lock");
+    Config {
+        name: Some("Phone A".into()),
+        clipboard: true,
+        ..Config::default()
+    }
+    .save(&path)
+    .unwrap();
+    let preloaded = Barrier::new(2);
+    let lock = super::ConfigLock::acquire(&path).unwrap();
+    let service = File::create(&service_path).unwrap();
+    service.lock().unwrap();
+    thread::scope(|scope| {
+        let child = scope.spawn(|| {
+            let initial = Config::load(&path).unwrap();
+            preloaded.wait();
+            let guard = File::open(&service_path).unwrap();
+            guard.lock().unwrap();
+            ready_with_config(&path, &initial, || {
+                panic!("bound endpoint for stale config")
+            })
+        });
+        preloaded.wait();
+        lock.save(&Config::default()).unwrap();
+        drop(service);
+        let error = child.join().unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "启动期间配置已变更，请重试");
+    });
+    ready_with_config(&path, &Config::default(), || Ok(())).unwrap();
 }

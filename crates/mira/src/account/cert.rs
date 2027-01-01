@@ -235,9 +235,27 @@ fn verify_issued(ca: &Certificate, leaf: &Certificate) -> io::Result<Option<u64>
     }
 }
 
+/// Opaque account identity for detecting session changes during a consent transaction.
+pub fn account_fingerprint() -> io::Result<Option<[u8; 32]>> {
+    Ok(load(&entry()?)?.map(|session| {
+        Sha256::new()
+            .chain_update(b"mira-account-fp:v1\0")
+            .chain_update(session.user_id.as_bytes())
+            .finalize()
+            .into()
+    }))
+}
+
 /// Persist explicit consent alongside the account-specific device identity.
 pub fn authorize_sharing(scope: [u8; 32]) -> io::Result<()> {
-    let _guard = crate::service::guard()?;
+    authorize_sharing_with_guard(scope, &crate::service::acquire_guard()?)
+}
+
+/// Write consent without reacquiring the service lock held by the caller.
+pub fn authorize_sharing_with_guard(
+    scope: [u8; 32],
+    _guard: &crate::service::ServiceGuard,
+) -> io::Result<()> {
     let session = load(&entry()?)?.ok_or_else(missing_session)?;
     let vault = store()?;
     let mut id = Identity::load(&vault, &session.user_id)?
