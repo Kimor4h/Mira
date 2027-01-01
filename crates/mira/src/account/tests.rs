@@ -546,6 +546,68 @@ fn malformed_data_and_vault_failures_do_not_leak_payloads() {
 }
 
 #[test]
+fn socks5h_proxy_routes_domain_without_leaking_credentials() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for SOCKS5h proxy connection"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let mut greeting = [0u8; 4];
+        stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 2, 2, 0]);
+        stream.write_all(&[5, 0]).unwrap();
+
+        let mut head = [0u8; 5];
+        stream.read_exact(&mut head).unwrap();
+        assert_eq!(&head[..4], &[5, 1, 0, 3]);
+        let mut domain = vec![0u8; usize::from(head[4])];
+        stream.read_exact(&mut domain).unwrap();
+        let mut port = [0u8; 2];
+        stream.read_exact(&mut port).unwrap();
+        assert_eq!(domain, b"account.xiaomi.com");
+        assert_eq!(u16::from_be_bytes(port), 443);
+
+        stream.write_all(&[5, 5]).unwrap();
+    });
+
+    let proxy = ureq::Proxy::new(&format!("socks5h://secret-user:secret-pass@{addr}")).unwrap();
+    let client: Agent = agent_builder().proxy(Some(proxy)).build().into();
+    let err = request(&client, START, None, Duration::from_secs(5))
+        .err()
+        .unwrap();
+    server.join().unwrap();
+
+    let message = err.to_string();
+    assert_eq!(message, "无法连接小米账号服务，请检查网络及系统证书");
+    assert!(!message.contains("secret-user"));
+    assert!(!message.contains("secret-pass"));
+}
+
+#[test]
 #[ignore = "opt-in: request an anonymous QR challenge, never display or poll it"]
 fn live_challenge() -> io::Result<()> {
     if std::env::var("MIRA_TEST_QR").as_deref() != Ok("1") {

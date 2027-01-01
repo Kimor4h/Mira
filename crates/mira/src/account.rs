@@ -141,7 +141,7 @@ fn service_token(headers: &HeaderMap) -> Option<String> {
     })
 }
 
-fn agent() -> Agent {
+fn agent_builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .root_certs(RootCerts::PlatformVerifier)
@@ -152,8 +152,10 @@ fn agent() -> Agent {
         .max_redirects(0)
         .http_status_as_error(false)
         .user_agent("Mozilla/5.0 Mira")
-        .build()
-        .into()
+}
+
+fn agent() -> Agent {
+    agent_builder().build().into()
 }
 
 // Keep raw HTTP errors, server messages and signed URLs out of CLI output.
