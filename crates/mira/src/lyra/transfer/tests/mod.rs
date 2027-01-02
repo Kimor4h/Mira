@@ -48,7 +48,7 @@ fn deliver(
     job: &mut Transfer,
     pc: &mut Transport,
     phone: &mut Transport,
-    peer: &Peer<'_>,
+    peer: &mut Peer<'_>,
     frame: Vec<u8>,
 ) -> Result<()> {
     phone.send(&frame)?;

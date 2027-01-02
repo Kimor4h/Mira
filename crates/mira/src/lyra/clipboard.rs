@@ -10,6 +10,7 @@ const CLIPBOARD_TOPIC: u8 = 2;
 const MAX_PACKET: usize = 131_072;
 const MAX_TOPICS: usize = 256;
 pub(super) const MIME_TEXT: u8 = 236;
+const MIME_JPEG: u8 = 155;
 const MIME_PNG: u8 = 157;
 const MIME_BOTH: u8 = 239;
 
@@ -59,7 +60,8 @@ impl Topic<'_> {
             [MIME_PNG] if advanced || crate::clipboard_data::png_name(self.extension) => {
                 return ClipboardEvent::Image(query(0));
             }
-            [code] if advanced => {
+            // HyperOS Notes also publishes named JPEG files without the advanced bit.
+            [code] if advanced || *code == MIME_JPEG => {
                 if let Ok(name) = std::str::from_utf8(self.extension)
                     && crate::clipboard_data::kind(name).is_some_and(|kind| kind.code == *code)
                 {

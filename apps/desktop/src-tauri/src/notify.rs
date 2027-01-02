@@ -66,6 +66,9 @@ mod tests {
             kind: SyncActivityKind::FileReceived,
             bytes: Some(2048),
             unix_secs: 1_700_000_000,
+            direction: None,
+            stage: None,
+            reason: None,
         });
 
         assert!(monitor.observe(&initial).is_empty());
@@ -84,12 +87,18 @@ mod tests {
             kind: SyncActivityKind::TextSent,
             bytes: Some(42),
             unix_secs: 1_700_000_001,
+            direction: None,
+            stage: None,
+            reason: None,
         });
         status.activities.push(SyncActivity {
             seq: 2,
             kind: SyncActivityKind::ImageReceived,
             bytes: Some(512 * 1024),
             unix_secs: 1_700_000_002,
+            direction: None,
+            stage: None,
+            reason: None,
         });
 
         let fresh = monitor.observe(&status);
@@ -108,6 +117,9 @@ mod tests {
             kind: SyncActivityKind::TextReceived,
             bytes: Some(100),
             unix_secs: 1_700_000_001,
+            direction: None,
+            stage: None,
+            reason: None,
         });
         monitor.observe(&old);
 
@@ -117,6 +129,9 @@ mod tests {
             kind: SyncActivityKind::FileReceived,
             bytes: Some(2 * 1024 * 1024),
             unix_secs: 1_700_000_010,
+            direction: None,
+            stage: None,
+            reason: None,
         });
 
         let fresh = monitor.observe(&restarted);

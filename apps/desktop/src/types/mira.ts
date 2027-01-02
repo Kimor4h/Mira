@@ -33,6 +33,9 @@ export interface SyncActivityDto {
   kind: SyncActivityKind;
   bytes: number | null;
   unix_secs: number;
+  direction?: string;
+  stage?: string;
+  reason?: string;
 }
 
 export interface SyncActivityEventDto extends SyncActivityDto {

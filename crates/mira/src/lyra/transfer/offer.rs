@@ -1,6 +1,6 @@
 //! Validate an incoming universalClipboard LogicalSync before binding a route.
 //! Only the active session and its verified phone key are authoritative.
-use super::{Peer, Signature, Verifier, codec, open, wire::Field};
+use super::{Key, Peer, Signature, Verifier, Zeroizing, codec, open, wire::Field};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rejected {
@@ -63,22 +63,35 @@ fn signed_challenge(credential: &[u8]) -> Result<(&[u8], Signature), Rejected> {
         .ok_or(Rejected::SignatureFormat)?;
     Ok((challenge, signature))
 }
-pub(super) fn verify(sync: &[u8], peer: &Peer<'_>) -> Result<(), Rejected> {
+pub(super) fn verify(sync: &[u8], peer: &Peer<'_>) -> Result<Key, Rejected> {
     let offer = fields(sync)?;
     let envelope = bytes(&offer, 6).ok_or(Rejected::Missing)?;
     if envelope.len() < 28 || envelope.len() > 2048 {
         return Err(Rejected::Format);
     }
-    // Context hints affect diagnostics only. Bind every proof to the current session.
+    // Field 3 is only a diagnostic hint. It cannot select a key or bind a route.
     let context = codec::value(&offer, 3).map_err(|_| Rejected::Format)?;
-    let evidence = open(peer.session, envelope).map_err(|_| {
-        if context > 1 {
-            Rejected::OtherContext
-        } else {
-            Rejected::CredentialAuth
+    let mut reason = if context > 1 {
+        Rejected::OtherContext
+    } else {
+        Rejected::CredentialAuth
+    };
+    let candidates =
+        std::iter::once(peer.main_session).chain(peer.fetch_keys.0.iter().map(|key| &**key));
+    for key in candidates {
+        let Ok(evidence) = open(key, envelope) else {
+            continue;
+        };
+        match verify_challenge(&evidence, peer) {
+            Ok(()) => return Ok(Zeroizing::new(*key)),
+            Err(error) => reason = error,
         }
-    })?;
-    let (input, signature) = signed_challenge(&evidence)?;
+    }
+    Err(reason)
+}
+
+fn verify_challenge(evidence: &[u8], peer: &Peer<'_>) -> Result<(), Rejected> {
+    let (input, signature) = signed_challenge(evidence)?;
     peer.key
         .verify(input, &signature)
         .map_err(|_| Rejected::SignatureInvalid)

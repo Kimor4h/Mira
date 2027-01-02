@@ -192,6 +192,30 @@ fn gallery_png_without_advanced_flag_is_a_fetch_not_inline_data() {
 }
 
 #[test]
+fn notes_jpeg_without_advanced_flag_still_requires_a_matching_safe_filename() {
+    let offer = |name: &[u8]| clipboard_event(&encode_topic(23, false, MIME_JPEG, name));
+    assert_eq!(
+        offer(b"note.jpeg"),
+        Some(ClipboardEvent::File(
+            Query {
+                sequence: 23,
+                item: 0
+            },
+            "note.jpeg".into()
+        ))
+    );
+    for invalid in [
+        b"".as_slice(),
+        b"note.png",
+        b"../note.jpg",
+        b"note.txt",
+        b"\xff.jpg",
+    ] {
+        assert_eq!(offer(invalid), Some(ClipboardEvent::Unsupported));
+    }
+}
+
+#[test]
 fn dynamic_topic_registration_before_clipboard_is_ignored() {
     let bytes = b"\x00\xff\x00\x05\x00\x02\x02uv\x02\x20\x00\xec\x02ok";
     let decoded = decode(bytes).unwrap();

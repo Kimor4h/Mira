@@ -21,41 +21,38 @@ use subtle::ConstantTimeEq;
 
 const MAX_ACTIVITIES: usize = 8;
 
-pub(super) fn activity_from_event(event: &Event) -> Option<(SyncActivityKind, Option<usize>)> {
-    match event {
-        Event::ClipboardSent { bytes } => Some((SyncActivityKind::TextSent, Some(*bytes))),
-        Event::ClipboardReceived { bytes } => Some((SyncActivityKind::TextReceived, Some(*bytes))),
-        Event::ClipboardImageSent { bytes } => Some((SyncActivityKind::ImageSent, Some(*bytes))),
-        Event::ClipboardImageReceived { bytes } => {
-            Some((SyncActivityKind::ImageReceived, Some(*bytes)))
+pub(super) fn activity_from_event(event: &Event, seq: u64, unix_secs: u64) -> Option<SyncActivity> {
+    let mut issue = None;
+    let (kind, bytes) = match event {
+        Event::ClipboardSent { bytes } => (SyncActivityKind::TextSent, Some(*bytes)),
+        Event::ClipboardReceived { bytes } => (SyncActivityKind::TextReceived, Some(*bytes)),
+        Event::ClipboardImageSent { bytes } => (SyncActivityKind::ImageSent, Some(*bytes)),
+        Event::ClipboardImageReceived { bytes } => (SyncActivityKind::ImageReceived, Some(*bytes)),
+        Event::ClipboardFileSent { bytes } => (SyncActivityKind::FileSent, Some(*bytes)),
+        Event::ClipboardFileReceived { bytes } => (SyncActivityKind::FileReceived, Some(*bytes)),
+        Event::ClipboardInboxFull => (SyncActivityKind::InboxFull, None),
+        Event::ClipboardUnsupported => (SyncActivityKind::Unsupported, None),
+        Event::ClipboardFailed { issue: labels }
+        | Event::ClipboardRequestRejected { issue: labels } => {
+            issue = Some(labels);
+            (SyncActivityKind::Failed, None)
         }
-        Event::ClipboardFileSent { bytes } => Some((SyncActivityKind::FileSent, Some(*bytes))),
-        Event::ClipboardFileReceived { bytes } => {
-            Some((SyncActivityKind::FileReceived, Some(*bytes)))
-        }
-        Event::ClipboardInboxFull => Some((SyncActivityKind::InboxFull, None)),
-        Event::ClipboardUnsupported => Some((SyncActivityKind::Unsupported, None)),
-        Event::ClipboardFailed { .. } | Event::ClipboardRequestRejected { .. } => {
-            Some((SyncActivityKind::Failed, None))
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn record_activity(
-    status: &mut Status,
-    next_seq: &mut u64,
-    kind: SyncActivityKind,
-    bytes: Option<usize>,
-    unix_secs: u64,
-) {
-    *next_seq = next_seq.saturating_add(1);
-    status.activities.push(SyncActivity {
-        seq: *next_seq,
+        _ => return None,
+    };
+    // ClipboardIssue contains only locally defined &'static str labels.
+    Some(SyncActivity {
+        seq,
         kind,
         bytes,
         unix_secs,
-    });
+        direction: issue.map(|i| i.direction.to_owned()),
+        stage: issue.map(|i| i.stage.to_owned()),
+        reason: issue.map(|i| i.reason.to_owned()),
+    })
+}
+
+pub(super) fn record_activity(status: &mut Status, activity: SyncActivity) {
+    status.activities.push(activity);
     if status.activities.len() > MAX_ACTIVITIES {
         let excess = status.activities.len() - MAX_ACTIVITIES;
         status.activities.drain(..excess);
@@ -216,13 +213,15 @@ pub(super) fn serve(config: Config, dir: &Path) -> io::Result<()> {
                 current.files = enabled && files;
                 return Ok(());
             }
-            if let Some((kind, bytes)) = activity_from_event(&event) {
-                let unix_secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let mut current = status.lock().unwrap();
-                record_activity(&mut current, &mut next_activity_seq, kind, bytes, unix_secs);
+            let unix_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if let Some(activity) =
+                activity_from_event(&event, next_activity_seq.saturating_add(1), unix_secs)
+            {
+                next_activity_seq = activity.seq;
+                record_activity(&mut status.lock().unwrap(), activity);
                 return Ok(());
             }
             let state = match event {

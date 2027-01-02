@@ -127,11 +127,12 @@ fn fetch_text(
 ) -> Result<()> {
     let (creds, phone, leaf) = devices(kind);
     let (mut pc, mut remote) = links()?;
-    let peer = Peer {
+    let mut peer = Peer {
         creds: &creds,
         kind,
         key: phone.verifying_key(),
-        session: &SESSION,
+        main_session: &SESSION,
+        fetch_keys: &mut FetchKeys::default(),
         address: remote.local_addr()?,
     };
     let current = Arc::new(Mutex::new("before".to_owned()));
@@ -145,7 +146,7 @@ fn fetch_text(
     let full = number(nested(&initial[4..], &[2, 1])?, 3)? as u32;
     assert_eq!(nested(&initial[4..], &[2, 1, 5, 6, 4])?, SERVICE);
     let sync = from_phone(full, SLOT, &inner(5, 6, &message(4, SERVICE)), None)?;
-    deliver(&mut job, &mut pc, &mut remote, &peer, sync)?;
+    deliver(&mut job, &mut pc, &mut remote, &mut peer, sync)?;
     let hello = recv_frame(&mut remote, WAIT)?;
     let suite = nested(&hello[4..], &[2, 1, 5, 7, 2, 6, 2, 1])?;
     let client = nested(suite, &[5, 2])?;
@@ -170,7 +171,7 @@ fn fetch_text(
         &mut job,
         &mut pc,
         &mut remote,
-        &peer,
+        &mut peer,
         from_phone(full, SLOT, &auth(2, 3, &notify), None)?,
     )?;
     let client_proof = recv_frame(&mut remote, WAIT)?;
@@ -188,9 +189,15 @@ fn fetch_text(
         &mut job,
         &mut pc,
         &mut remote,
-        &peer,
+        &mut peer,
         from_phone(full, SLOT, &auth(4, 5, &finish), None)?,
     )?;
+    assert!(
+        peer.fetch_keys
+            .0
+            .front()
+            .is_some_and(|confirmed| **confirmed == key)
+    );
     let service = recv_frame(&mut remote, WAIT)?;
     let request = open(&key, nested(&service[4..], &[2, 1, 5])?)?;
     assert_eq!(nested(&request, &[2, 2])?, SERVICE);
@@ -203,7 +210,7 @@ fn fetch_text(
         &mut job,
         &mut pc,
         &mut remote,
-        &peer,
+        &mut peer,
         from_phone(full, SLOT, &accepted, None)?,
     )?;
     assert!(matches!(job.phase, Phase::Service(_)));
@@ -211,7 +218,7 @@ fn fetch_text(
         &mut job,
         &mut pc,
         &mut remote,
-        &peer,
+        &mut peer,
         from_phone(full, SLOT, &accepted, Some(&key))?,
     )?;
     if !ack_only {
@@ -241,12 +248,12 @@ fn fetch_text(
         codec::control(SLOT, 3, &grant, Some(&[9; 32]))?,
         codec::control(SLOT, 3, &stale, Some(&key))?,
     ] {
-        deliver(&mut job, &mut pc, &mut remote, &peer, packet)?;
+        deliver(&mut job, &mut pc, &mut remote, &mut peer, packet)?;
         assert!(matches!(job.phase, Phase::Port { hint: None, .. }));
     }
     let deadline = job.deadline;
     let candidate = if legacy {
-        grant.clone()
+        [grant.clone(), message(7, &[42; 32])].concat()
     } else {
         // A sealed grant must win over an earlier conflicting hint.
         [
@@ -262,7 +269,7 @@ fn fetch_text(
         &mut job,
         &mut pc,
         &mut remote,
-        &peer,
+        &mut peer,
         codec::control(slot, 3, &candidate, None)?,
     )?;
     assert_eq!(job.deadline, deadline);
@@ -283,7 +290,7 @@ fn fetch_text(
             &mut job,
             &mut pc,
             &mut remote,
-            &peer,
+            &mut peer,
             codec::control(slot, 3, &grant, Some(&key))?,
         )?;
     }

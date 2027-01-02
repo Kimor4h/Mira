@@ -154,9 +154,13 @@ pub(super) fn port_hint(
     let body = port_message(packet, 3).ok()?;
     let fields = checked_fields(body).ok()?;
     if request == 0
-        || !fields
-            .iter()
-            .all(|field| matches!(field, Field::Integer(1..=3, _) | Field::Integer(5, 1)))
+        || !fields.iter().all(|field| match field {
+            Field::Integer(1..=3, _) | Field::Integer(5, 1) => true,
+            // HyperOS includes this opaque extension on the first reply only.
+            // Ignore its contents. The candidate still needs authenticated media.
+            Field::Bytes(7, bytes) => bytes.len() == 32,
+            _ => false,
+        })
         || value(&fields, 1).ok()? != u64::from(request)
     {
         return None;

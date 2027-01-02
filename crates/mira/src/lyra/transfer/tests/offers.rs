@@ -8,7 +8,8 @@ fn offer_proof_rejections_are_typed_and_bound_to_the_active_phone() -> Result<()
         creds: &creds,
         kind: PeerKind(2),
         key: phone.verifying_key(),
-        session: &SESSION,
+        main_session: &SESSION,
+        fetch_keys: &mut FetchKeys::default(),
         address: "127.0.0.1:1234".parse()?,
     };
     let challenge = [11; 32];
@@ -31,7 +32,7 @@ fn offer_proof_rejections_are_typed_and_bound_to_the_active_phone() -> Result<()
         .concat())
     };
     let good = envelope(&SESSION, 1, &proof)?;
-    assert_eq!(offer::verify(&good, &peer), Ok(()));
+    assert_eq!(offer::verify(&good, &peer).map(|_| ()), Ok(()));
     let mut damaged = good.clone();
     *damaged.last_mut().unwrap() ^= 1;
     for (sync, reason) in [
@@ -65,7 +66,7 @@ fn offer_proof_rejections_are_typed_and_bound_to_the_active_phone() -> Result<()
             Rejected::SignatureInvalid,
         ),
     ] {
-        assert_eq!(offer::verify(&sync, &peer), Err(reason));
+        assert_eq!(offer::verify(&sync, &peer).map(|_| ()), Err(reason));
     }
     Ok(())
 }
@@ -74,29 +75,30 @@ fn offer_proof_rejections_are_typed_and_bound_to_the_active_phone() -> Result<()
 fn rejected_offer_expires_on_original_deadline_without_any_reply() -> Result<()> {
     let (creds, phone, _) = devices(PeerKind(2));
     let (mut pc, mut remote) = links()?;
-    let peer = Peer {
+    let mut peer = Peer {
         creds: &creds,
         kind: PeerKind(2),
         key: phone.verifying_key(),
-        session: &SESSION,
+        main_session: &SESSION,
+        fetch_keys: &mut FetchKeys::default(),
         address: remote.local_addr()?,
     };
     let mut active = Some(Transfer::offer(1, "private synthetic text"));
     let deadline = active.as_ref().unwrap().deadline;
     let unrelated = from_phone(8, 0, &inner(5, 6, &message(4, b"other")), None)?;
     assert!(matches!(
-        dispatch(&mut active, 17, &unrelated[4..], &peer, &mut pc),
+        dispatch(&mut active, 17, &unrelated[4..], &mut peer, &mut pc),
         Dispatch::Ignored
     ));
     assert!(active.as_ref().unwrap().wait_hint.is_none());
     let full_zero = from_phone(0, SLOT, &inner(5, 6, &message(4, SERVICE)), Some(&SESSION))?;
     assert!(matches!(
-        dispatch(&mut active, 17, &full_zero[4..], &peer, &mut pc),
+        dispatch(&mut active, 17, &full_zero[4..], &mut peer, &mut pc),
         Dispatch::Ignored
     ));
     let request = from_phone(8, 0, &inner(5, 6, &message(4, SERVICE)), None)?;
     assert!(matches!(
-        dispatch(&mut active, 17, &request[4..], &peer, &mut pc),
+        dispatch(&mut active, 17, &request[4..], &mut peer, &mut pc),
         Dispatch::Rejected(Some(SessionEvent::ClipboardRequestRejected(_)))
     ));
     assert_eq!(active.as_ref().unwrap().deadline, deadline);
@@ -128,11 +130,12 @@ fn dispatch_ignores_wrong_channel_and_wrong_phase_but_accepts_authenticated_prog
 {
     let (creds, phone, _) = devices(PeerKind(1));
     let (mut pc, remote) = links()?;
-    let peer = Peer {
+    let mut peer = Peer {
         creds: &creds,
         kind: PeerKind(1),
         key: phone.verifying_key(),
-        session: &SESSION,
+        main_session: &SESSION,
+        fetch_keys: &mut FetchKeys::default(),
         address: remote.local_addr()?,
     };
     let mut active = Some(Transfer::offer(1, "private synthetic text"));
@@ -148,7 +151,7 @@ fn dispatch_ignores_wrong_channel_and_wrong_phase_but_accepts_authenticated_prog
     .concat();
     let good_sync = from_phone(42, 0, &inner(5, 6, &sync), None)?;
     assert!(matches!(
-        dispatch(&mut active, 17, &good_sync[4..], &peer, &mut pc),
+        dispatch(&mut active, 17, &good_sync[4..], &mut peer, &mut pc),
         Dispatch::Accepted
     ));
     // Now in Phase::Accept (expecting encrypted logical on SLOT, full=42).
@@ -161,7 +164,7 @@ fn dispatch_ignores_wrong_channel_and_wrong_phase_but_accepts_authenticated_prog
         from_phone(42, SLOT, &dummy, None)?,
     ] {
         assert!(matches!(
-            dispatch(&mut active, 17, &ignored[4..], &peer, &mut pc),
+            dispatch(&mut active, 17, &ignored[4..], &mut peer, &mut pc),
             Dispatch::Ignored
         ));
     }
@@ -178,23 +181,23 @@ fn dispatch_ignores_wrong_channel_and_wrong_phase_but_accepts_authenticated_prog
     let request = [message(2, SERVICE), message(3, &user)].concat();
     let bind = from_phone(42, SLOT, &inner(1, 2, &request), Some(&SESSION))?;
     assert!(matches!(
-        dispatch(&mut active, 17, &bind[4..], &peer, &mut pc),
+        dispatch(&mut active, 17, &bind[4..], &mut peer, &mut pc),
         Dispatch::Accepted
     ));
     // Now in Phase::Bound: a duplicate logical bind frame is wrong-phase -> Ignored,
     // an unauthenticated mode-0 port frame -> Ignored, and an authenticated port request -> Accepted.
     assert!(matches!(
-        dispatch(&mut active, 17, &bind[4..], &peer, &mut pc),
+        dispatch(&mut active, 17, &bind[4..], &mut peer, &mut pc),
         Dispatch::Ignored
     ));
     let mode0_port = codec::control(SLOT, 2, &keys, None)?;
     assert!(matches!(
-        dispatch(&mut active, 0x29, &mode0_port[4..], &peer, &mut pc),
+        dispatch(&mut active, 0x29, &mode0_port[4..], &mut peer, &mut pc),
         Dispatch::Ignored
     ));
     let auth_port = codec::control(SLOT, 2, &keys, Some(&SESSION))?;
     assert!(matches!(
-        dispatch(&mut active, 0x29, &auth_port[4..], &peer, &mut pc),
+        dispatch(&mut active, 0x29, &auth_port[4..], &mut peer, &mut pc),
         Dispatch::Accepted
     ));
     Ok(())
