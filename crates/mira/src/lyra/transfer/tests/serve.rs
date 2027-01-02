@@ -52,6 +52,227 @@ fn finish(full: u32, channel: &[u8], proof: u8) -> Result<Vec<u8>> {
 }
 
 #[test]
+fn dispatch_fetch_keys_deduplicate_and_evict_in_order() -> Result<()> {
+    let (creds, phone, _) = devices(PeerKind(1));
+    let (mut pc, mut remote) = links()?;
+    let mut peer = Peer {
+        creds: &creds,
+        kind: PeerKind(1),
+        key: phone.verifying_key(),
+        main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
+        fetch_keys: &mut FetchKeys::default(),
+        address: remote.local_addr()?,
+    };
+    let order = |keys: &FetchKeys| keys.0.iter().map(|key| **key).collect::<Vec<_>>();
+    let steps: &[(u8, &[u8])] = &[
+        (1, &[1]),
+        (2, &[2, 1]),
+        (3, &[3, 2, 1]),
+        (4, &[4, 3, 2, 1]),
+        (2, &[2, 4, 3, 1]),
+        (2, &[2, 4, 3, 1]),
+        (5, &[5, 2, 4, 3]),
+    ];
+    for (index, &(seed, expected)) in steps.iter().enumerate() {
+        cancel_confirmed_fetch(&mut peer, &mut pc, &mut remote, seed, index % 2 == 1)?;
+        let expected: Vec<[u8; 32]> = expected.iter().map(|&n| [n; 32]).collect();
+        assert_eq!(order(peer.fetch_keys), expected);
+    }
+    // Evicted key 1 is rejected; retained keys 2 and 5 are accepted.
+    let mut evicted = Some(Transfer::offer(1, "evicted"));
+    let bad = signed_sync(&phone, &[1; 32], SERVICE, 134, &[10; 32])?;
+    assert!(matches!(
+        dispatch_frame(&mut evicted, &mut peer, &mut pc, &mut remote, &bad)?,
+        Dispatch::Rejected(Some(SessionEvent::ClipboardRequestRejected(issue)))
+            if issue.reason == "sync_other_key_context"
+    ));
+    for (seq, seed) in [(2, 2u8), (3, 5u8)] {
+        let mut active = Some(Transfer::offer(seq, "retained"));
+        let good = signed_sync(&phone, &[seed; 32], SERVICE, 134, &[20 + seq; 32])?;
+        assert!(matches!(
+            dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &good)?,
+            Dispatch::Accepted
+        ));
+        recv_frame(&mut remote, WAIT)?;
+        cancel(&mut active, &mut pc);
+        recv_frame(&mut remote, WAIT)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn binding_and_port_enforce_route_consistency_including_sign_extended_int32() -> Result<()> {
+    let (creds, phone, _) = devices(PeerKind(1));
+    let (mut pc, mut remote) = links()?;
+    let mut peer = Peer {
+        creds: &creds,
+        kind: PeerKind(1),
+        key: phone.verifying_key(),
+        main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
+        fetch_keys: &mut FetchKeys::default(),
+        address: remote.local_addr()?,
+    };
+    cancel_confirmed_fetch(&mut peer, &mut pc, &mut remote, 21, false)?;
+    let channel = [21; 32];
+    let high_full: u32 = 0xF08E_A343;
+    let sign_extended: u64 = high_full as i32 as i64 as u64;
+    let wrong_high: u64 = (high_full - 1) as i32 as i64 as u64;
+    let bogus_upper: u64 = (1u64 << 32) | u64::from(high_full);
+    let transfer = [5; 32];
+
+    let sync_for = |full: u32, nonce: u8| -> Result<Vec<u8>> {
+        let cred = signed_credential(&phone, &[nonce; 32])?;
+        let mut sync = integer(3, 134);
+        sync.extend(peer_bytes(34, SERVICE));
+        sync.extend(peer_bytes(50, &seal(&channel, &cred)?));
+        from_phone(full, 0, &[vec![8, 5], peer_bytes(50, &sync)].concat(), None)
+    };
+    let bind_frame = |full: u32, field3: Option<u64>, key: &[u8]| -> Result<Vec<u8>> {
+        let mut fields = [integer(1, 12), integer(2, 1)].concat();
+        if let Some(value) = field3 {
+            fields.extend(integer(3, value));
+        }
+        fields.extend(message(4, &transfer));
+        fields.extend(message(5, &[6; 32]));
+        let user = inner(1, 10, &fields);
+        let request = [message(2, SERVICE), message(3, &user)].concat();
+        from_phone(full, SLOT, &inner(1, 2, &request), Some(key))
+    };
+
+    // 1) Offer #1 accepts a real-HyperOS-style service binding (omitting field 3),
+    //    then cancels before media. Save its exact encrypted ServiceRequest payload.
+    let mut first = Some(Transfer::offer(1, "first"));
+    assert!(matches!(
+        dispatch_frame(
+            &mut first,
+            &mut peer,
+            &mut pc,
+            &mut remote,
+            &sync_for(100, 1)?
+        )?,
+        Dispatch::Accepted
+    ));
+    recv_frame(&mut remote, WAIT)?;
+    let first_bind = bind_frame(100, None, &channel)?;
+    assert!(matches!(
+        dispatch_frame(&mut first, &mut peer, &mut pc, &mut remote, &first_bind)?,
+        Dispatch::Accepted
+    ));
+    recv_frame(&mut remote, WAIT)?;
+    cancel(&mut first, &mut pc);
+    recv_frame(&mut remote, WAIT)?;
+
+    // 2) Offer #2 on high-bit full rejects mismatched binding field 3 (including non-matching
+    //    64-bit values), ignores replayed ServiceRequest ciphertext rewritten to the new full,
+    //    and accepts sign-extended int32 field 3 on both binding and PortRequest.
+    for bad_field3 in [42, wrong_high, bogus_upper] {
+        let mut active = Some(Transfer::offer(2, "bad-bind"));
+        assert!(matches!(
+            dispatch_frame(
+                &mut active,
+                &mut peer,
+                &mut pc,
+                &mut remote,
+                &sync_for(high_full, 2)?
+            )?,
+            Dispatch::Accepted
+        ));
+        recv_frame(&mut remote, WAIT)?;
+        let bad = bind_frame(high_full, Some(bad_field3), &channel)?;
+        assert!(matches!(
+            dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &bad)?,
+            Dispatch::Rejected(Some(SessionEvent::ClipboardFailed(issue)))
+                if (issue.stage, issue.reason) == ("service_request", "binding_full_mismatch")
+        ));
+        assert!(active.is_none());
+        recv_frame(&mut remote, WAIT)?;
+    }
+
+    let mut active = Some(Transfer::offer(3, "good-high-full"));
+    assert!(matches!(
+        dispatch_frame(
+            &mut active,
+            &mut peer,
+            &mut pc,
+            &mut remote,
+            &sync_for(high_full, 3)?
+        )?,
+        Dispatch::Accepted
+    ));
+    recv_frame(&mut remote, WAIT)?;
+    let accept_deadline = active.as_ref().unwrap().deadline;
+    // Replay the exact encrypted ServiceRequest from Offer #1 under the new outer full.
+    let replayed_logical = [
+        integer(1, 11),
+        integer(2, SLOT.into()),
+        integer(3, high_full.into()),
+        integer(4, 1),
+        message(5, nested(&first_bind[4..], &[2, 1, 5])?),
+    ]
+    .concat();
+    let replayed_frame = frame(17, &message(2, &message(1, &replayed_logical)))?;
+    assert!(matches!(
+        dispatch_frame(
+            &mut active,
+            &mut peer,
+            &mut pc,
+            &mut remote,
+            &replayed_frame
+        )?,
+        Dispatch::Ignored
+    ));
+    assert!(matches!(
+        active.as_ref().unwrap().phase,
+        Phase::Accept { .. }
+    ));
+    assert_eq!(active.as_ref().unwrap().deadline, accept_deadline);
+
+    // Fresh ServiceRequest with sign-extended int32 field 3 succeeds.
+    let good_bind = bind_frame(high_full, Some(sign_extended), &channel)?;
+    assert!(matches!(
+        dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &good_bind)?,
+        Dispatch::Accepted
+    ));
+    recv_frame(&mut remote, WAIT)?;
+    let bound_deadline = active.as_ref().unwrap().deadline;
+
+    // Phase::Bound ignores authenticated PortRequest whose field 3 names another route.
+    let port_body = |field3: u64| {
+        [
+            integer(1, 12),
+            integer(2, 1),
+            integer(3, field3),
+            message(4, &transfer),
+            message(5, &[6; 32]),
+        ]
+        .concat()
+    };
+    for bad_port_full in [100, wrong_high, bogus_upper] {
+        let stale = codec::control(SLOT, 2, &port_body(bad_port_full), Some(&channel))?;
+        assert!(matches!(
+            dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &stale)?,
+            Dispatch::Ignored
+        ));
+        assert!(matches!(
+            active.as_ref().unwrap().phase,
+            Phase::Bound { .. }
+        ));
+        assert_eq!(active.as_ref().unwrap().deadline, bound_deadline);
+    }
+    // Authenticated PortRequest with sign-extended int32 field 3 matches high_full and proceeds.
+    let good_port = codec::control(SLOT, 2, &port_body(sign_extended), Some(&channel))?;
+    assert!(matches!(
+        dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &good_port)?,
+        Dispatch::Accepted
+    ));
+    assert!(matches!(active.as_ref().unwrap().phase, Phase::Media(_)));
+    recv_frame(&mut remote, WAIT)?;
+    Ok(())
+}
+
+#[test]
 fn fetch_keys_move_duplicates_to_front_before_eviction() {
     let mut keys = FetchKeys::default();
     for seed in [1, 2, 3, 4, 2, 2] {
@@ -340,7 +561,7 @@ fn serve_text(kind: PeerKind, peer_slot: bool, fetches: &[u8], channel: [u8; 32]
             .receive(Instant::now() + Duration::from_millis(20))?
             .is_none()
     );
-    assert_eq!(peer.offer_proofs.0.len(), 1);
+    assert_eq!(peer.offer_proofs.sync.len(), 1);
     // Reuse the exact same signed credential, as HyperOS does. Only the
     // nonce and ciphertext change between these two valid requests.
     let fresh = sync_frame(&channel, service, context, &credential)?;

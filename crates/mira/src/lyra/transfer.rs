@@ -27,6 +27,7 @@ use p256::{
     },
     elliptic_curve::sec1::ToSec1Point,
 };
+use sha2::{Digest, Sha256};
 use std::{
     io,
     net::{SocketAddr, UdpSocket},
@@ -59,15 +60,40 @@ impl FetchKeys {
 
 // Shared by all Offer routes and key contexts on this physical connection.
 #[derive(Default)]
-pub(super) struct OfferProofs(std::collections::VecDeque<[u8; 32]>);
+pub(super) struct OfferProofs {
+    pub(super) sync: std::collections::VecDeque<[u8; 32]>,
+    pub(super) bind: std::collections::VecDeque<[u8; 32]>,
+}
 
 impl OfferProofs {
-    fn consume(&mut self, proof_digest: [u8; 32]) {
-        if self.0.len() == 64 {
-            self.0.pop_front();
-        }
-        self.0.push_back(proof_digest);
+    const MAX_RECENT: usize = 64;
+
+    pub(super) fn has_sync(&self, digest: &[u8; 32]) -> bool {
+        self.sync.contains(digest)
     }
+
+    pub(super) fn consume_sync(&mut self, proof_digest: [u8; 32]) {
+        if self.sync.len() == Self::MAX_RECENT {
+            self.sync.pop_front();
+        }
+        self.sync.push_back(proof_digest);
+    }
+
+    fn has_bind(&self, digest: &[u8; 32]) -> bool {
+        self.bind.contains(digest)
+    }
+
+    fn consume_bind(&mut self, proof_digest: [u8; 32]) {
+        if self.bind.len() == Self::MAX_RECENT {
+            self.bind.pop_front();
+        }
+        self.bind.push_back(proof_digest);
+    }
+}
+
+// Protobuf encodes int32 values with bit 31 set as 64-bit sign-extended varints.
+fn matches_full(raw: u64, full: u32) -> bool {
+    raw == u64::from(full) || raw == (full as i32 as i64 as u64)
 }
 
 pub(super) struct Peer<'a> {
@@ -181,7 +207,7 @@ fn port_request(id: u32, full: u32, transfer: &[u8], channel: &[u8], slot: u8) -
 }
 
 impl Phase {
-    fn bind_request(service: &[u8], request: &[u8], channel: &Key) -> Result<Self> {
+    fn bind_request(service: &[u8], request: &[u8], channel: &Key, full: u32) -> Result<Self> {
         ensure!(
             number(request, 1)? == 1 && nested(request, &[2, 2])? == service,
             "invalid clipboard service"
@@ -192,6 +218,16 @@ impl Phase {
             "invalid phone platform"
         );
         let binding = nested(details, &[10]).context(Failure("missing_port_binding"))?;
+        let binding_fields = codec::checked_fields(binding)?;
+        // HyperOS omits field 3 on service bindings, while fixtures and other
+        // peers may include it (as uint32 or sign-extended protobuf int32).
+        if binding_fields
+            .iter()
+            .any(|field| matches!(field, wire::Field::Integer(3, _) | wire::Field::Bytes(3, _)))
+        {
+            let value = number(binding, 3)?;
+            ensure!(matches_full(value, full), Failure("binding_full_mismatch"));
+        }
         let id = u32::try_from(number(binding, 1)?)?;
         ensure!((1..=i32::MAX as u32).contains(&id), "invalid SDK client");
         let key = |tag| -> Result<Key> { Ok(Zeroizing::new(nested(binding, &[tag])?.try_into()?)) };
@@ -460,9 +496,11 @@ impl Transfer {
         {
             return Ok(false);
         }
-        let data = nested(logical, &[5])?;
+        let Ok(data) = nested(logical, &[5]) else {
+            return Ok(false);
+        };
         let (next, outgoing, authenticated) = match &self.phase {
-            Phase::Sync if encrypted == 0 && number(data, 1)? == 5 => {
+            Phase::Sync if encrypted == 0 && number(data, 1).ok() == Some(5) => {
                 let sync = nested(data, &[6])?;
                 if let Some(name) = wire::bytes_field(sync, 4) {
                     ensure!(
@@ -481,7 +519,7 @@ impl Transfer {
                     false,
                 )
             }
-            Phase::Notify(local, nonce) if encrypted == 0 && number(data, 1)? == 6 => {
+            Phase::Notify(local, nonce) if encrypted == 0 && number(data, 1).ok() == Some(6) => {
                 let notify = nested(data, &[7, 2, 6, 3])?;
                 let (auth, pending, phone) = respond(peer.creds, peer.kind, local, nonce, notify)
                     .context(Failure("peer_proof"))?;
@@ -492,7 +530,7 @@ impl Transfer {
                     true,
                 )
             }
-            Phase::Finish(pending) if encrypted == 0 && number(data, 1)? == 6 => {
+            Phase::Finish(pending) if encrypted == 0 && number(data, 1).ok() == Some(6) => {
                 let key = pending
                     .confirm(nested(data, &[7, 2, 6, 5, 1])?)
                     .context(Failure("confirmation_failed"))?;
@@ -540,13 +578,15 @@ impl Transfer {
                 let Ok(request) = open(&**channel, data) else {
                     return Ok(false);
                 };
-                let bound = Phase::bind_request(service, &request, channel)?;
+                let digest: [u8; 32] = Sha256::digest(data).into();
+                if peer.offer_proofs.has_bind(&digest) {
+                    return Ok(false);
+                }
+                let bound = Phase::bind_request(service, &request, channel, full)?;
                 let accepted = inner(2, 3, &integer(3, 1));
-                (
-                    bound,
-                    codec::logical(remote, full, &accepted, Some(&**channel))?,
-                    true,
-                )
+                let packet = codec::logical(remote, full, &accepted, Some(&**channel))?;
+                peer.offer_proofs.consume_bind(digest);
+                (bound, packet, true)
             }
             _ => return Ok(false),
         };
@@ -593,7 +633,7 @@ impl Transfer {
         grant.extend(message(5, &account));
         grant.extend(message(6, &sealed));
         let packet = codec::logical(remote, full, &inner(5, 6, &grant), None)?;
-        peer.offer_proofs.consume(proof_digest);
+        peer.offer_proofs.consume_sync(proof_digest);
         link.send(&packet)?;
         self.full = full;
         self.remote = remote;
@@ -654,6 +694,15 @@ impl Transfer {
                 user,
                 channel,
             } => {
+                // Ignore port requests whose field 3 names another logical route
+                // (accepting both uint32 and sign-extended protobuf int32 encodings).
+                let control_fields = codec::checked_fields(control)?;
+                if control_fields.iter().any(|field| {
+                    matches!(field, wire::Field::Integer(3, _) | wire::Field::Bytes(3, _))
+                }) && !number(control, 3).is_ok_and(|value| matches_full(value, self.full))
+                {
+                    return Ok(false);
+                }
                 ensure!(
                     number(control, 2)? == 1
                         && bool::from(

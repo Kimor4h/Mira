@@ -73,14 +73,14 @@ fn offer_proof_rejections_are_typed_and_bound_to_the_active_phone() -> Result<()
         assert_eq!(offer::verify(&sync, &peer).map(|_| ()), Err(reason));
     }
     // Verification alone is side-effect free. Only grants consume slots.
-    assert!(peer.offer_proofs.0.is_empty());
-    peer.offer_proofs.consume(digest);
+    assert!(peer.offer_proofs.sync.is_empty());
+    peer.offer_proofs.consume_sync(digest);
     for seed in 12..=74 {
-        peer.offer_proofs.consume([seed; 32]);
+        peer.offer_proofs.consume_sync([seed; 32]);
     }
     assert_eq!(offer::verify(&good, &peer).err(), Some(Rejected::Replayed));
-    peer.offer_proofs.consume([75; 32]);
-    assert_eq!(peer.offer_proofs.0.len(), 64);
+    peer.offer_proofs.consume_sync([75; 32]);
+    assert_eq!(peer.offer_proofs.sync.len(), 64);
     assert!(offer::verify(&good, &peer).is_ok());
     Ok(())
 }
@@ -216,5 +216,107 @@ fn dispatch_ignores_wrong_channel_and_wrong_phase_but_accepts_authenticated_prog
         dispatch(&mut active, 0x29, &auth_port[4..], &mut peer, &mut pc),
         Dispatch::Accepted
     ));
+    Ok(())
+}
+
+#[test]
+fn malformed_logical_payloads_are_ignored_in_accept_and_bound() -> Result<()> {
+    let (creds, phone, _) = devices(PeerKind(1));
+    let (mut pc, mut remote) = links()?;
+    let mut peer = Peer {
+        creds: &creds,
+        kind: PeerKind(1),
+        key: phone.verifying_key(),
+        main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
+        fetch_keys: &mut FetchKeys::default(),
+        address: remote.local_addr()?,
+    };
+    let mut active = Some(Transfer::offer(1, "text"));
+    let challenge = [8; 32];
+    let sig: Signature = phone.try_sign(&challenge)?;
+    let proof = [message(1, &challenge), message(2, sig.to_der().as_bytes())].concat();
+    let sync = [
+        integer(3, 1),
+        message(4, SERVICE),
+        message(6, &seal(&SESSION, &inner(1, 3, &inner(2, 3, &proof)))?),
+    ]
+    .concat();
+    let good = from_phone(42, 0, &inner(5, 6, &sync), None)?;
+    assert!(matches!(
+        dispatch(&mut active, 17, &good[4..], &mut peer, &mut pc),
+        Dispatch::Accepted
+    ));
+    let _grant = recv_frame(&mut remote, WAIT)?;
+    let raw_logical = |extra: &[u8]| -> Result<Vec<u8>> {
+        let mut logical = [
+            integer(1, 11),
+            integer(2, SLOT.into()),
+            integer(3, 42),
+            integer(4, 1),
+        ]
+        .concat();
+        logical.extend_from_slice(extra);
+        frame(17, &message(2, &message(1, &logical)))
+    };
+    let malformed = [raw_logical(&[])?, raw_logical(&integer(5, 3))?];
+
+    // Phase::Accept: missing or non-bytes field 5 must be ignored without cancelling.
+    let accept_deadline = active.as_ref().unwrap().deadline;
+    for bad in &malformed {
+        assert!(matches!(
+            dispatch(&mut active, 17, &bad[4..], &mut peer, &mut pc),
+            Dispatch::Ignored
+        ));
+        let job = active.as_ref().unwrap();
+        assert!(matches!(job.phase, Phase::Accept { .. }));
+        assert_eq!(job.deadline, accept_deadline);
+        assert!(
+            remote
+                .receive(Instant::now() + Duration::from_millis(20))?
+                .is_none()
+        );
+    }
+
+    // Valid encrypted binding request still advances Accept -> Bound.
+    let keys = [
+        integer(1, 12),
+        integer(2, 1),
+        integer(3, 42),
+        message(4, &[5; 32]),
+        message(5, &[6; 32]),
+    ]
+    .concat();
+    let user = inner(1, 10, &keys);
+    let request = [message(2, SERVICE), message(3, &user)].concat();
+    let bind = from_phone(42, SLOT, &inner(1, 2, &request), Some(&SESSION))?;
+    assert!(matches!(
+        dispatch(&mut active, 17, &bind[4..], &mut peer, &mut pc),
+        Dispatch::Accepted
+    ));
+    let _accepted = recv_frame(&mut remote, WAIT)?;
+
+    // Phase::Bound: missing or non-bytes field 5 must also be ignored cleanly.
+    let bound_deadline = active.as_ref().unwrap().deadline;
+    for bad in &malformed {
+        assert!(matches!(
+            dispatch(&mut active, 17, &bad[4..], &mut peer, &mut pc),
+            Dispatch::Ignored
+        ));
+        let job = active.as_ref().unwrap();
+        assert!(matches!(job.phase, Phase::Bound { .. }));
+        assert_eq!(job.deadline, bound_deadline);
+        assert!(
+            remote
+                .receive(Instant::now() + Duration::from_millis(20))?
+                .is_none()
+        );
+    }
+    let auth_port = codec::control(SLOT, 2, &keys, Some(&SESSION))?;
+    assert!(matches!(
+        dispatch(&mut active, 0x29, &auth_port[4..], &mut peer, &mut pc),
+        Dispatch::Accepted
+    ));
+    assert!(matches!(active.as_ref().unwrap().phase, Phase::Media(_)));
     Ok(())
 }

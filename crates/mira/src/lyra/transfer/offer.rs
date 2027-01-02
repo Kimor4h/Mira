@@ -91,7 +91,7 @@ pub(super) fn verify(sync: &[u8], peer: &Peer<'_>) -> Result<(Key, [u8; 32]), Re
         // HyperOS reuses the signed challenge but seals it afresh for each
         // request. The authenticated envelope is independent of the outer route.
         let digest = Sha256::digest(envelope).into();
-        if peer.offer_proofs.0.contains(&digest) {
+        if peer.offer_proofs.has_sync(&digest) {
             return Err(Rejected::Replayed);
         }
         return Ok((Zeroizing::new(*key), digest));
