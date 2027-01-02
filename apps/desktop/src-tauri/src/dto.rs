@@ -28,6 +28,12 @@ pub struct SyncActivityDto {
     pub kind: SyncActivityKind,
     pub bytes: Option<usize>,
     pub unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,6 +60,9 @@ impl From<SyncActivity> for SyncActivityDto {
             kind: activity.kind,
             bytes: activity.bytes,
             unix_secs: activity.unix_secs,
+            direction: activity.direction,
+            stage: activity.stage,
+            reason: activity.reason,
         }
     }
 }

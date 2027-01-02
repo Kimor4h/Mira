@@ -970,7 +970,9 @@ fn exchange_with_hooks(
     let mut transfer = None;
     let mut pending_file: Option<FileCheck> = None;
     let mut pending = None;
-    let mut session: Option<Zeroizing<[u8; 32]>> = None;
+    let mut main_session: Option<Zeroizing<[u8; 32]>> = None;
+    let mut fetch_keys = transfer::FetchKeys::default();
+    let mut offer_proofs = transfer::OfferProofs::default();
     let mut main_channel: Option<LogicalChannel> = None;
     let mut connected = false;
     let mut keepalive: Option<keepalive::KeepAlive> = None;
@@ -1008,7 +1010,7 @@ fn exchange_with_hooks(
             && clipboard.is_some()
             && (last_poll.elapsed() >= POLL_INTERVAL
                 || clipboard.as_ref().is_some_and(|sync| sync.poll_in_flight()))
-            && let Some(key) = &session
+            && let Some(key) = &main_session
         {
             flush_clipboard_async(
                 clipboard.as_deref_mut().expect("checked above"),
@@ -1143,7 +1145,7 @@ fn exchange_with_hooks(
         } else if connected && packet[0] == 17 {
             if let Ok(logical) = nested(body, &[2, 1]) {
                 if main_channel.is_some_and(|ch| ch.matches(logical)) {
-                    if let Some(key) = &session
+                    if let Some(key) = &main_session
                         && number(logical, 4).ok() == Some(1)
                         && let Ok(ct) = nested(logical, &[5])
                         && let Ok(plain) = open(&**key, ct)
@@ -1159,7 +1161,7 @@ fn exchange_with_hooks(
         } else if connected && matches!(packet[0], 0x21 | 0x29) {
             if packet[0] == 0x29 && body.first().is_some_and(|&slot| slot > 1) {
                 route_transfer = true;
-            } else if let Some(key) = &session
+            } else if let Some(key) = &main_session
                 && let Some(plain) = decode_networking(packet[0], body, &key[..])
             {
                 peer_alive = true;
@@ -1169,16 +1171,18 @@ fn exchange_with_hooks(
         let mut transfer_event = None;
         if route_transfer
             && transfer.is_some()
-            && let (Some(verified_key), Some(key)) = (&peer_key, &session)
+            && let (Some(verified_key), Some(key)) = (&peer_key, &main_session)
         {
-            let peer = transfer::Peer {
+            let mut peer = transfer::Peer {
                 creds,
                 kind,
                 key: verified_key,
-                session: &key[..],
+                main_session: key,
+                fetch_keys: &mut fetch_keys,
+                offer_proofs: &mut offer_proofs,
                 address: addr,
             };
-            match transfer::dispatch(&mut transfer, packet[0], body, &peer, &mut transport) {
+            match transfer::dispatch(&mut transfer, packet[0], body, &mut peer, &mut transport) {
                 transfer::Dispatch::Accepted => peer_alive = true,
                 transfer::Dispatch::Ignored => {}
                 transfer::Dispatch::Rejected(event) => transfer_event = event,
@@ -1215,7 +1219,7 @@ fn exchange_with_hooks(
         let Ok(logical) = nested(body, &[2, 1]) else {
             continue;
         };
-        if let Some(key) = &session {
+        if let Some(key) = &main_session {
             if number(logical, 4).ok() != Some(1) {
                 continue;
             }
@@ -1283,7 +1287,7 @@ fn exchange_with_hooks(
                 Some(result) => result?,
                 None => break,
             }
-            session = Some(key);
+            main_session = Some(key);
         }
     }
     if !connected {
@@ -1293,7 +1297,7 @@ fn exchange_with_hooks(
         {
             trace.log(Kind::HandshakeTimeout);
         }
-        if session.is_some() {
+        if main_session.is_some() {
             bail!("双向认证成功，等待加密连接确认超时");
         }
         if pending.is_some() {

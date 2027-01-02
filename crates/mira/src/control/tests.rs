@@ -105,38 +105,76 @@ fn legacy_status_defaults_and_current_wire_keys() {
 fn sync_activity_ring_buffer_bounds_history_and_maps_events() {
     use crate::service::Event;
 
+    let summary = |event| activity_from_event(event, 1, 0).map(|a| (a.kind, a.bytes));
     assert_eq!(
-        activity_from_event(&Event::ClipboardReceived { bytes: 512 }),
+        summary(&Event::ClipboardReceived { bytes: 512 }),
         Some((SyncActivityKind::TextReceived, Some(512)))
     );
     assert_eq!(
-        activity_from_event(&Event::ClipboardImageReceived { bytes: 4096 }),
+        summary(&Event::ClipboardImageReceived { bytes: 4096 }),
         Some((SyncActivityKind::ImageReceived, Some(4096)))
     );
     assert_eq!(
-        activity_from_event(&Event::ClipboardFileReceived { bytes: 8192 }),
+        summary(&Event::ClipboardFileReceived { bytes: 8192 }),
         Some((SyncActivityKind::FileReceived, Some(8192)))
     );
     assert_eq!(
-        activity_from_event(&Event::ClipboardInboxFull),
+        summary(&Event::ClipboardInboxFull),
         Some((SyncActivityKind::InboxFull, None))
     );
-    assert_eq!(activity_from_event(&Event::Searching), None);
+    assert_eq!(summary(&Event::Searching), None);
 
     let mut status = Status::stopped();
-    let mut seq = 0;
     for i in 0..12 {
-        record_activity(
-            &mut status,
-            &mut seq,
-            SyncActivityKind::TextReceived,
-            Some(i * 10),
-            1_700_000_000 + i as u64,
-        );
+        let event = Event::ClipboardReceived { bytes: i * 10 };
+        let activity = activity_from_event(&event, i as u64 + 1, 1_700_000_000 + i as u64).unwrap();
+        record_activity(&mut status, activity);
     }
     assert_eq!(status.activities.len(), 8);
     assert_eq!(status.activities.first().unwrap().seq, 5);
     assert_eq!(status.activities.last().unwrap().seq, 12);
+}
+
+#[test]
+fn only_terminal_offer_failures_publish_sanitized_activity() {
+    use crate::service::{ClipboardIssue, Event};
+    let issue = ClipboardIssue {
+        direction: "send",
+        stage: "offer",
+        reason: "sync_other_key_context",
+    };
+    let after_rejection = |terminal| {
+        [Event::ClipboardRequestRejected { issue }, terminal]
+            .iter()
+            .filter_map(|event| activity_from_event(event, 8, 42))
+            .collect::<Vec<_>>()
+    };
+    let success = after_rejection(Event::ClipboardSent { bytes: 9177 });
+    assert_eq!(success.len(), 1);
+    assert_eq!(success[0].kind, SyncActivityKind::TextSent);
+
+    // Offer timeout carries the first rejection reason via wait_hint.
+    let timeout = after_rejection(Event::ClipboardFailed { issue });
+    assert_eq!(timeout.len(), 1);
+    let json = serde_json::to_value(&timeout[0]).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "seq": 8, "kind": "failed", "unix_secs": 42,
+            "direction": "send", "stage": "offer", "reason": "sync_other_key_context"
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<super::SyncActivity>(json).unwrap(),
+        timeout[0]
+    );
+}
+
+#[test]
+fn legacy_activity_without_issue_labels_round_trips() {
+    let legacy = serde_json::json!({"seq": 1, "kind": "text_sent", "bytes": 48, "unix_secs": 20});
+    let activity: super::SyncActivity = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(activity).unwrap(), legacy);
 }
 
 fn directory(test: &str) -> PathBuf {

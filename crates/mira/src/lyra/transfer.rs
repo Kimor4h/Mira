@@ -27,6 +27,7 @@ use p256::{
     },
     elliptic_curve::sec1::ToSec1Point,
 };
+use sha2::{Digest, Sha256};
 use std::{
     io,
     net::{SocketAddr, UdpSocket},
@@ -41,11 +42,67 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DURATION: Duration = Duration::from_secs(10 * 60);
 type Key = Zeroizing<[u8; 32]>;
 
+// Owned by one authenticated physical connection. A phone may reuse a
+// confirmed Fetch context even after the transfer itself has been cancelled.
+#[derive(Default)]
+pub(super) struct FetchKeys(std::collections::VecDeque<Key>);
+
+impl FetchKeys {
+    fn remember(&mut self, key: &Key) {
+        const MAX_RECENT: usize = 4;
+        self.0.retain(|old| !bool::from(old[..].ct_eq(&key[..])));
+        if self.0.len() == MAX_RECENT {
+            self.0.pop_back();
+        }
+        self.0.push_front(key.clone());
+    }
+}
+
+// Shared by all Offer routes and key contexts on this physical connection.
+#[derive(Default)]
+pub(super) struct OfferProofs {
+    pub(super) sync: std::collections::VecDeque<[u8; 32]>,
+    pub(super) bind: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl OfferProofs {
+    const MAX_RECENT: usize = 64;
+
+    pub(super) fn has_sync(&self, digest: &[u8; 32]) -> bool {
+        self.sync.contains(digest)
+    }
+
+    pub(super) fn consume_sync(&mut self, proof_digest: [u8; 32]) {
+        if self.sync.len() == Self::MAX_RECENT {
+            self.sync.pop_front();
+        }
+        self.sync.push_back(proof_digest);
+    }
+
+    fn has_bind(&self, digest: &[u8; 32]) -> bool {
+        self.bind.contains(digest)
+    }
+
+    fn consume_bind(&mut self, proof_digest: [u8; 32]) {
+        if self.bind.len() == Self::MAX_RECENT {
+            self.bind.pop_front();
+        }
+        self.bind.push_back(proof_digest);
+    }
+}
+
+// Protobuf encodes int32 values with bit 31 set as 64-bit sign-extended varints.
+fn matches_full(raw: u64, full: u32) -> bool {
+    raw == u64::from(full) || raw == (full as i32 as i64 as u64)
+}
+
 pub(super) struct Peer<'a> {
     pub creds: &'a Credentials,
     pub kind: crate::discovery::PeerKind,
     pub key: &'a VerifyingKey,
-    pub session: &'a [u8],
+    pub main_session: &'a [u8; 32],
+    pub fetch_keys: &'a mut FetchKeys,
+    pub offer_proofs: &'a mut OfferProofs,
     pub address: SocketAddr,
 }
 
@@ -70,8 +127,12 @@ enum Phase {
         hint: Option<PortHint>,
     },
     Offered,
-    Accept(Vec<u8>),
+    Accept {
+        service: Vec<u8>,
+        channel: Key,
+    },
     Bound {
+        channel: Key,
         id: u32,
         transfer: Key,
         user: Key,
@@ -146,7 +207,7 @@ fn port_request(id: u32, full: u32, transfer: &[u8], channel: &[u8], slot: u8) -
 }
 
 impl Phase {
-    fn bind_request(service: &[u8], request: &[u8]) -> Result<Self> {
+    fn bind_request(service: &[u8], request: &[u8], channel: &Key, full: u32) -> Result<Self> {
         ensure!(
             number(request, 1)? == 1 && nested(request, &[2, 2])? == service,
             "invalid clipboard service"
@@ -157,10 +218,21 @@ impl Phase {
             "invalid phone platform"
         );
         let binding = nested(details, &[10]).context(Failure("missing_port_binding"))?;
+        let binding_fields = codec::checked_fields(binding)?;
+        // HyperOS omits field 3 on service bindings, while fixtures and other
+        // peers may include it (as uint32 or sign-extended protobuf int32).
+        if binding_fields
+            .iter()
+            .any(|field| matches!(field, wire::Field::Integer(3, _) | wire::Field::Bytes(3, _)))
+        {
+            let value = number(binding, 3)?;
+            ensure!(matches_full(value, full), Failure("binding_full_mismatch"));
+        }
         let id = u32::try_from(number(binding, 1)?)?;
         ensure!((1..=i32::MAX as u32).contains(&id), "invalid SDK client");
         let key = |tag| -> Result<Key> { Ok(Zeroizing::new(nested(binding, &[tag])?.try_into()?)) };
         Ok(Self::Bound {
+            channel: channel.clone(),
             id,
             transfer: key(4)?,
             user: key(5)?,
@@ -276,7 +348,7 @@ impl Transfer {
             Phase::Notify(..) => "peer_auth",
             Phase::Finish(_) => "key_confirmation",
             Phase::Service(_) => "service",
-            Phase::Accept(_) => "service_request",
+            Phase::Accept { .. } => "service_request",
             Phase::Port {
                 hint: Some(PortHint::Trying { media, .. }),
                 ..
@@ -367,7 +439,7 @@ impl Transfer {
         &mut self,
         kind: u8,
         body: &[u8],
-        peer: &Peer<'_>,
+        peer: &mut Peer<'_>,
         link: &mut Transport,
     ) -> Result<bool> {
         if self.expired(Instant::now()) {
@@ -424,9 +496,11 @@ impl Transfer {
         {
             return Ok(false);
         }
-        let data = nested(logical, &[5])?;
+        let Ok(data) = nested(logical, &[5]) else {
+            return Ok(false);
+        };
         let (next, outgoing, authenticated) = match &self.phase {
-            Phase::Sync if encrypted == 0 && number(data, 1)? == 5 => {
+            Phase::Sync if encrypted == 0 && number(data, 1).ok() == Some(5) => {
                 let sync = nested(data, &[6])?;
                 if let Some(name) = wire::bytes_field(sync, 4) {
                     ensure!(
@@ -445,7 +519,7 @@ impl Transfer {
                     false,
                 )
             }
-            Phase::Notify(local, nonce) if encrypted == 0 && number(data, 1)? == 6 => {
+            Phase::Notify(local, nonce) if encrypted == 0 && number(data, 1).ok() == Some(6) => {
                 let notify = nested(data, &[7, 2, 6, 3])?;
                 let (auth, pending, phone) = respond(peer.creds, peer.kind, local, nonce, notify)
                     .context(Failure("peer_proof"))?;
@@ -456,10 +530,11 @@ impl Transfer {
                     true,
                 )
             }
-            Phase::Finish(pending) if encrypted == 0 && number(data, 1)? == 6 => {
+            Phase::Finish(pending) if encrypted == 0 && number(data, 1).ok() == Some(6) => {
                 let key = pending
                     .confirm(nested(data, &[7, 2, 6, 5, 1])?)
                     .context(Failure("confirmation_failed"))?;
+                peer.fetch_keys.remember(&key);
                 let user = [integer(1, 2), message(2, b"org.mira"), integer(6, 1)].concat();
                 let request = [
                     integer(1, 1),
@@ -499,15 +574,19 @@ impl Transfer {
                     true,
                 )
             }
-            Phase::Accept(service) if encrypted == 1 => {
-                let request = open(peer.session, data)?;
-                let bound = Phase::bind_request(service, &request)?;
+            Phase::Accept { service, channel } if encrypted == 1 => {
+                let Ok(request) = open(&**channel, data) else {
+                    return Ok(false);
+                };
+                let digest: [u8; 32] = Sha256::digest(data).into();
+                if peer.offer_proofs.has_bind(&digest) {
+                    return Ok(false);
+                }
+                let bound = Phase::bind_request(service, &request, channel, full)?;
                 let accepted = inner(2, 3, &integer(3, 1));
-                (
-                    bound,
-                    codec::logical(remote, full, &accepted, Some(peer.session))?,
-                    true,
-                )
+                let packet = codec::logical(remote, full, &accepted, Some(&**channel))?;
+                peer.offer_proofs.consume_bind(digest);
+                (bound, packet, true)
             }
             _ => return Ok(false),
         };
@@ -520,7 +599,7 @@ impl Transfer {
     fn accept_sync(
         &mut self,
         sync: &[u8],
-        peer: &Peer<'_>,
+        peer: &mut Peer<'_>,
         remote: u8,
         full: u32,
         link: &mut Transport,
@@ -538,13 +617,13 @@ impl Transfer {
         }
         // Nothing before this check binds the new channel to the live phone.
         // In particular, do not change the route or sign a reply on rejection.
-        offer::verify(sync, peer)?;
+        let (channel, proof_digest) = offer::verify(sync, peer)?;
         let nonce = random::<32>()?;
         let signed: Signature = peer.creds.signer.try_sign(&nonce)?;
         let mut proof = message(1, &nonce);
         proof.extend(message(2, signed.to_der().as_bytes()));
         let role = inner(2, 3, &proof);
-        let sealed = seal(peer.session, &inner(1, 3, &role))?;
+        let sealed = seal(&*channel, &inner(1, 3, &role))?;
         let mut grant = Vec::new();
         for (tag, value) in [(1, 15_000), (2, 48), (3, 1)] {
             grant.extend(integer(tag, value));
@@ -554,10 +633,14 @@ impl Transfer {
         grant.extend(message(5, &account));
         grant.extend(message(6, &sealed));
         let packet = codec::logical(remote, full, &inner(5, 6, &grant), None)?;
+        peer.offer_proofs.consume_sync(proof_digest);
         link.send(&packet)?;
         self.full = full;
         self.remote = remote;
-        self.phase = Phase::Accept(service.to_owned());
+        self.phase = Phase::Accept {
+            service: service.to_owned(),
+            channel,
+        };
         self.note_progress();
         Ok(true)
     }
@@ -567,7 +650,7 @@ impl Transfer {
         // channel. Only authenticated frames for this SDK client may fail it.
         let (key, kind, id) = match &self.phase {
             Phase::Port { channel, id, .. } => (&channel[..], 3, *id),
-            Phase::Bound { id, .. } => (peer.session, 2, *id),
+            Phase::Bound { channel, id, .. } => (&channel[..], 2, *id),
             _ => return Ok(false),
         };
         let Ok(plain) = open(key, data) else {
@@ -605,7 +688,21 @@ impl Transfer {
                 }
                 Media::connect(local, address, server, transfer.clone())?
             }
-            Phase::Bound { id, transfer, user } => {
+            Phase::Bound {
+                id,
+                transfer,
+                user,
+                channel,
+            } => {
+                // Ignore port requests whose field 3 names another logical route
+                // (accepting both uint32 and sign-extended protobuf int32 encodings).
+                let control_fields = codec::checked_fields(control)?;
+                if control_fields.iter().any(|field| {
+                    matches!(field, wire::Field::Integer(3, _) | wire::Field::Bytes(3, _))
+                }) && !number(control, 3).is_ok_and(|value| matches_full(value, self.full))
+                {
+                    return Ok(false);
+                }
                 ensure!(
                     number(control, 2)? == 1
                         && bool::from(
@@ -627,7 +724,7 @@ impl Transfer {
                     Some(_) => link.send(&plain)?,
                     None => {
                         let authenticated =
-                            codec::control(self.remote, 3, &reply, Some(peer.session))?;
+                            codec::control(self.remote, 3, &reply, Some(&**channel))?;
                         link.send(&authenticated)?;
                         media.schedule_legacy_reply(plain);
                     }
@@ -884,7 +981,7 @@ pub(super) fn dispatch(
     active: &mut Option<Transfer>,
     kind: u8,
     body: &[u8],
-    peer: &Peer<'_>,
+    peer: &mut Peer<'_>,
     link: &mut Transport,
 ) -> Dispatch {
     let Some(job) = active.as_mut() else {

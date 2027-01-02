@@ -4,11 +4,13 @@ use super::*;
 fn candidate_cannot_write_unauthenticated_text_or_suppress_a_later_grant() -> Result<()> {
     let (creds, phone, _) = devices(PeerKind(2));
     let (mut pc, mut remote) = links()?;
-    let peer = Peer {
+    let mut peer = Peer {
         creds: &creds,
         kind: PeerKind(2),
         key: phone.verifying_key(),
-        session: &SESSION,
+        main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
+        fetch_keys: &mut FetchKeys::default(),
         address: remote.local_addr()?,
     };
     let current = Arc::new(Mutex::new("unchanged".to_string()));
@@ -87,7 +89,7 @@ fn candidate_cannot_write_unauthenticated_text_or_suppress_a_later_grant() -> Re
         &mut job,
         &mut pc,
         &mut remote,
-        &peer,
+        &mut peer,
         codec::control(SLOT, 3, &grant, Some(&key))?,
     )?;
     assert!(matches!(job.phase, Phase::Media(_)));
@@ -194,7 +196,16 @@ fn port_hints_are_strictly_scoped_and_never_supply_an_address_or_key() -> Result
         hint(123, 44, 43000, &integer(5, 1))?,
         Some(("127.0.0.1:43000".parse()?, 44))
     );
+    let extension = message(7, &[42; 32]);
+    assert_eq!(
+        hint(123, 44, 43000, &[integer(5, 1), extension.clone()].concat())?,
+        Some(("127.0.0.1:43000".parse()?, 44))
+    );
     for bad in [
+        hint(123, 44, 43000, &message(7, &[42; 31]))?,
+        hint(123, 44, 43000, &message(7, &[42; 33]))?,
+        hint(123, 44, 43000, &integer(7, 1))?,
+        hint(123, 44, 43000, &[extension.clone(), extension].concat())?,
         hint(124, 44, 43000, &[])?,
         hint(123, 0, 43000, &[])?,
         hint(123, 1 << 32, 43000, &[])?,
