@@ -80,8 +80,18 @@ fn media_reply(
 }
 
 fn from_phone(full: u32, slot: u8, body: &[u8], key: Option<&[u8]>) -> Result<Vec<u8>> {
+    from_phone_route(11, full, slot, body, key)
+}
+
+fn from_phone_route(
+    remote: u8,
+    full: u32,
+    slot: u8,
+    body: &[u8],
+    key: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     // Simulate the remote endpoint without using the local reply or routing code.
-    let mut route = vec![8, 11, 16];
+    let mut route = vec![8, remote, 16];
     route.extend(peer_length(slot.into()));
     route.push(24);
     route.extend(peer_length(full as usize));
@@ -121,6 +131,23 @@ fn auth(kind: u64, tag: u32, body: &[u8]) -> Vec<u8> {
     let pair = inner(kind, tag, body);
     let envelope = [integer(1, 2), integer(2, 4), message(6, &pair)].concat();
     inner(6, 7, &inner(1, 2, &envelope))
+}
+
+pub(super) fn png(side: u32, mut seed: u32) -> Vec<u8> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    let rgba: Vec<u8> = (0..side * side * 4)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out)
+        .write_image(&rgba, side, side, ExtendedColorType::Rgba8)
+        .unwrap();
+    out
 }
 
 mod association;

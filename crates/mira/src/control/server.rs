@@ -32,8 +32,7 @@ pub(super) fn activity_from_event(event: &Event, seq: u64, unix_secs: u64) -> Op
         Event::ClipboardFileReceived { bytes } => (SyncActivityKind::FileReceived, Some(*bytes)),
         Event::ClipboardInboxFull => (SyncActivityKind::InboxFull, None),
         Event::ClipboardUnsupported => (SyncActivityKind::Unsupported, None),
-        Event::ClipboardFailed { issue: labels }
-        | Event::ClipboardRequestRejected { issue: labels } => {
+        Event::ClipboardFailed { issue: labels } => {
             issue = Some(labels);
             (SyncActivityKind::Failed, None)
         }

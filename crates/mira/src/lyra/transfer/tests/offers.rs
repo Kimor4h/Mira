@@ -3,12 +3,14 @@ use super::*;
 #[test]
 fn offer_proof_rejections_are_typed_and_bound_to_the_active_phone() -> Result<()> {
     use offer::Rejected;
+    use sha2::Digest;
     let (creds, phone, _) = devices(PeerKind(2));
     let peer = Peer {
         creds: &creds,
         kind: PeerKind(2),
         key: phone.verifying_key(),
         main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
         fetch_keys: &mut FetchKeys::default(),
         address: "127.0.0.1:1234".parse()?,
     };
@@ -32,7 +34,9 @@ fn offer_proof_rejections_are_typed_and_bound_to_the_active_phone() -> Result<()
         .concat())
     };
     let good = envelope(&SESSION, 1, &proof)?;
-    assert_eq!(offer::verify(&good, &peer).map(|_| ()), Ok(()));
+    let (_, digest) = offer::verify(&good, &peer)?;
+    let expected: [u8; 32] = Sha256::digest(nested(&good, &[6])?).into();
+    assert_eq!(digest, expected);
     let mut damaged = good.clone();
     *damaged.last_mut().unwrap() ^= 1;
     for (sync, reason) in [
@@ -68,6 +72,16 @@ fn offer_proof_rejections_are_typed_and_bound_to_the_active_phone() -> Result<()
     ] {
         assert_eq!(offer::verify(&sync, &peer).map(|_| ()), Err(reason));
     }
+    // Verification alone is side-effect free. Only grants consume slots.
+    assert!(peer.offer_proofs.0.is_empty());
+    peer.offer_proofs.consume(digest);
+    for seed in 12..=74 {
+        peer.offer_proofs.consume([seed; 32]);
+    }
+    assert_eq!(offer::verify(&good, &peer).err(), Some(Rejected::Replayed));
+    peer.offer_proofs.consume([75; 32]);
+    assert_eq!(peer.offer_proofs.0.len(), 64);
+    assert!(offer::verify(&good, &peer).is_ok());
     Ok(())
 }
 
@@ -80,6 +94,7 @@ fn rejected_offer_expires_on_original_deadline_without_any_reply() -> Result<()>
         kind: PeerKind(2),
         key: phone.verifying_key(),
         main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
         fetch_keys: &mut FetchKeys::default(),
         address: remote.local_addr()?,
     };
@@ -135,6 +150,7 @@ fn dispatch_ignores_wrong_channel_and_wrong_phase_but_accepts_authenticated_prog
         kind: PeerKind(1),
         key: phone.verifying_key(),
         main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
         fetch_keys: &mut FetchKeys::default(),
         address: remote.local_addr()?,
     };

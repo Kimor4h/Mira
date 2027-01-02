@@ -9,6 +9,7 @@ fn candidate_cannot_write_unauthenticated_text_or_suppress_a_later_grant() -> Re
         kind: PeerKind(2),
         key: phone.verifying_key(),
         main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
         fetch_keys: &mut FetchKeys::default(),
         address: remote.local_addr()?,
     };

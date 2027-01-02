@@ -972,6 +972,7 @@ fn exchange_with_hooks(
     let mut pending = None;
     let mut main_session: Option<Zeroizing<[u8; 32]>> = None;
     let mut fetch_keys = transfer::FetchKeys::default();
+    let mut offer_proofs = transfer::OfferProofs::default();
     let mut main_channel: Option<LogicalChannel> = None;
     let mut connected = false;
     let mut keepalive: Option<keepalive::KeepAlive> = None;
@@ -1178,6 +1179,7 @@ fn exchange_with_hooks(
                 key: verified_key,
                 main_session: key,
                 fetch_keys: &mut fetch_keys,
+                offer_proofs: &mut offer_proofs,
                 address: addr,
             };
             match transfer::dispatch(&mut transfer, packet[0], body, &mut peer, &mut transport) {

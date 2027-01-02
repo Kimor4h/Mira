@@ -136,31 +136,42 @@ fn sync_activity_ring_buffer_bounds_history_and_maps_events() {
 }
 
 #[test]
-fn failed_activities_only_forward_static_labels_and_read_legacy_status() {
+fn only_terminal_offer_failures_publish_sanitized_activity() {
     use crate::service::{ClipboardIssue, Event};
     let issue = ClipboardIssue {
         direction: "send",
         stage: "offer",
         reason: "sync_other_key_context",
     };
-    for event in [
-        Event::ClipboardFailed { issue },
-        Event::ClipboardRequestRejected { issue },
-    ] {
-        let activity = activity_from_event(&event, 8, 42).unwrap();
-        let json = serde_json::to_value(&activity).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "seq": 8, "kind": "failed", "unix_secs": 42,
-                "direction": "send", "stage": "offer", "reason": "sync_other_key_context"
-            })
-        );
-        assert_eq!(
-            serde_json::from_value::<super::SyncActivity>(json).unwrap(),
-            activity
-        );
-    }
+    let after_rejection = |terminal| {
+        [Event::ClipboardRequestRejected { issue }, terminal]
+            .iter()
+            .filter_map(|event| activity_from_event(event, 8, 42))
+            .collect::<Vec<_>>()
+    };
+    let success = after_rejection(Event::ClipboardSent { bytes: 9177 });
+    assert_eq!(success.len(), 1);
+    assert_eq!(success[0].kind, SyncActivityKind::TextSent);
+
+    // Offer timeout carries the first rejection reason via wait_hint.
+    let timeout = after_rejection(Event::ClipboardFailed { issue });
+    assert_eq!(timeout.len(), 1);
+    let json = serde_json::to_value(&timeout[0]).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "seq": 8, "kind": "failed", "unix_secs": 42,
+            "direction": "send", "stage": "offer", "reason": "sync_other_key_context"
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<super::SyncActivity>(json).unwrap(),
+        timeout[0]
+    );
+}
+
+#[test]
+fn legacy_activity_without_issue_labels_round_trips() {
     let legacy = serde_json::json!({"seq": 1, "kind": "text_sent", "bytes": 48, "unix_secs": 20});
     let activity: super::SyncActivity = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(serde_json::to_value(activity).unwrap(), legacy);

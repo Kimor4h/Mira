@@ -49,10 +49,24 @@ pub(super) struct FetchKeys(std::collections::VecDeque<Key>);
 impl FetchKeys {
     fn remember(&mut self, key: &Key) {
         const MAX_RECENT: usize = 4;
+        self.0.retain(|old| !bool::from(old[..].ct_eq(&key[..])));
         if self.0.len() == MAX_RECENT {
             self.0.pop_back();
         }
         self.0.push_front(key.clone());
+    }
+}
+
+// Shared by all Offer routes and key contexts on this physical connection.
+#[derive(Default)]
+pub(super) struct OfferProofs(std::collections::VecDeque<[u8; 32]>);
+
+impl OfferProofs {
+    fn consume(&mut self, proof_digest: [u8; 32]) {
+        if self.0.len() == 64 {
+            self.0.pop_front();
+        }
+        self.0.push_back(proof_digest);
     }
 }
 
@@ -62,6 +76,7 @@ pub(super) struct Peer<'a> {
     pub key: &'a VerifyingKey,
     pub main_session: &'a [u8; 32],
     pub fetch_keys: &'a mut FetchKeys,
+    pub offer_proofs: &'a mut OfferProofs,
     pub address: SocketAddr,
 }
 
@@ -522,7 +537,9 @@ impl Transfer {
                 )
             }
             Phase::Accept { service, channel } if encrypted == 1 => {
-                let request = open(&**channel, data)?;
+                let Ok(request) = open(&**channel, data) else {
+                    return Ok(false);
+                };
                 let bound = Phase::bind_request(service, &request, channel)?;
                 let accepted = inner(2, 3, &integer(3, 1));
                 (
@@ -542,7 +559,7 @@ impl Transfer {
     fn accept_sync(
         &mut self,
         sync: &[u8],
-        peer: &Peer<'_>,
+        peer: &mut Peer<'_>,
         remote: u8,
         full: u32,
         link: &mut Transport,
@@ -560,7 +577,7 @@ impl Transfer {
         }
         // Nothing before this check binds the new channel to the live phone.
         // In particular, do not change the route or sign a reply on rejection.
-        let channel = offer::verify(sync, peer)?;
+        let (channel, proof_digest) = offer::verify(sync, peer)?;
         let nonce = random::<32>()?;
         let signed: Signature = peer.creds.signer.try_sign(&nonce)?;
         let mut proof = message(1, &nonce);
@@ -576,6 +593,7 @@ impl Transfer {
         grant.extend(message(5, &account));
         grant.extend(message(6, &sealed));
         let packet = codec::logical(remote, full, &inner(5, 6, &grant), None)?;
+        peer.offer_proofs.consume(proof_digest);
         link.send(&packet)?;
         self.full = full;
         self.remote = remote;

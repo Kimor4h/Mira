@@ -18,6 +18,97 @@ fn reverse_offer_uses_the_confirmed_context_even_after_fetch_cancellation() -> R
     serve_text(PeerKind(1), false, &[21, 22], SESSION)
 }
 
+fn dispatch_frame(
+    active: &mut Option<Transfer>,
+    peer: &mut Peer<'_>,
+    pc: &mut Transport,
+    remote: &mut Transport,
+    frame: &[u8],
+) -> Result<Dispatch> {
+    remote.send(frame)?;
+    let frame = recv_frame(pc, WAIT)?;
+    Ok(dispatch(active, frame[0], &frame[4..], peer, pc))
+}
+
+fn pending_fetch(
+    peer: &Peer<'_>,
+    pc: &mut Transport,
+    remote: &mut Transport,
+    channel: [u8; 32],
+) -> Result<Transfer> {
+    let mut job = Transfer::fetch(QUERY, Stamp::Empty, &peer.creds.uid, pc)?;
+    recv_frame(remote, WAIT)?;
+    job.remote = 11;
+    job.phase = Phase::Finish(Pending {
+        key: Zeroizing::new(channel),
+        proof: Zeroizing::new(vec![42; 32]),
+    });
+    Ok(job)
+}
+
+fn finish(full: u32, channel: &[u8], proof: u8) -> Result<Vec<u8>> {
+    let confirmation = message(1, &seal(channel, &[proof; 32])?);
+    from_phone(full, SLOT, &auth(4, 5, &confirmation), None)
+}
+
+#[test]
+fn fetch_keys_move_duplicates_to_front_before_eviction() {
+    let mut keys = FetchKeys::default();
+    for seed in [1, 2, 3, 4, 2, 2] {
+        keys.remember(&Zeroizing::new([seed; 32]));
+    }
+    let order = |keys: &FetchKeys| keys.0.iter().map(|key| **key).collect::<Vec<_>>();
+    assert_eq!(order(&keys), [[2; 32], [4; 32], [3; 32], [1; 32]]);
+    keys.remember(&Zeroizing::new([5; 32]));
+    assert_eq!(order(&keys), [[5; 32], [2; 32], [4; 32], [3; 32]]);
+}
+
+#[test]
+fn failed_and_cancelled_fetch_ignore_late_confirmation_without_changing_keys() -> Result<()> {
+    let (creds, phone, _) = devices(PeerKind(1));
+    let (mut pc, mut remote) = links()?;
+    let mut peer = Peer {
+        creds: &creds,
+        kind: PeerKind(1),
+        key: phone.verifying_key(),
+        main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
+        fetch_keys: &mut FetchKeys::default(),
+        address: remote.local_addr()?,
+    };
+    for seed in 1..=4 {
+        peer.fetch_keys.remember(&Zeroizing::new([seed; 32]));
+    }
+    let previous = peer.fetch_keys.0.clone();
+    for fail in [true, false] {
+        let channel = [21; 32];
+        let job = pending_fetch(&peer, &mut pc, &mut remote, channel)?;
+        let full = job.full;
+        let mut active = Some(job);
+        if fail {
+            let invalid = finish(full, &channel, 43)?;
+            assert!(matches!(
+                dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &invalid)?,
+                Dispatch::Rejected(Some(SessionEvent::ClipboardFailed(issue)))
+                    if issue.reason == "confirmation_failed"
+            ));
+        } else {
+            cancel(&mut active, &mut pc);
+        }
+        assert!(active.is_none());
+        assert_eq!(peer.fetch_keys.0, previous);
+        recv_frame(&mut remote, WAIT)?;
+        let late = finish(full, &channel, 42)?;
+        assert!(matches!(
+            dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &late)?,
+            Dispatch::Ignored
+        ));
+        assert!(active.is_none());
+        assert_eq!(peer.fetch_keys.0, previous);
+    }
+    Ok(())
+}
+
 fn cancel_confirmed_fetch(
     peer: &mut Peer<'_>,
     pc: &mut Transport,
@@ -25,53 +116,125 @@ fn cancel_confirmed_fetch(
     seed: u8,
     reach_port: bool,
 ) -> Result<()> {
-    let mut job = Transfer::fetch(QUERY, Stamp::Empty, &peer.creds.uid, pc)?;
-    recv_frame(remote, WAIT)?;
-    let full = job.full;
     let channel = [seed; 32];
-    job.remote = 11;
-    job.phase = Phase::Finish(Pending {
-        key: Zeroizing::new(channel),
-        proof: Zeroizing::new(vec![42; 32]),
-    });
-    let invalid = message(1, &seal(&channel, &[43; 32])?);
-    let previous = peer.fetch_keys.0.len();
-    assert!(
-        deliver(
-            &mut job,
-            pc,
-            remote,
-            peer,
-            from_phone(full, SLOT, &auth(4, 5, &invalid), None)?,
-        )
-        .is_err()
-    );
-    assert_eq!(peer.fetch_keys.0.len(), previous);
-    assert!(!peer.fetch_keys.0.iter().any(|key| **key == channel));
-
-    let finish = message(1, &seal(&channel, &[42; 32])?);
-    deliver(
-        &mut job,
-        pc,
-        remote,
-        peer,
-        from_phone(full, SLOT, &auth(4, 5, &finish), None)?,
-    )?;
-    assert!(matches!(job.phase, Phase::Service(_)));
+    let job = pending_fetch(peer, pc, remote, channel)?;
+    let full = job.full;
+    let mut active = Some(job);
+    let valid = finish(full, &channel, 42)?;
+    assert!(matches!(
+        dispatch_frame(&mut active, peer, pc, remote, &valid)?,
+        Dispatch::Accepted
+    ));
+    assert!(matches!(active.as_ref().unwrap().phase, Phase::Service(_)));
+    assert_eq!(*peer.fetch_keys.0[0], channel);
     recv_frame(remote, WAIT)?;
     if reach_port {
-        deliver(
-            &mut job,
-            pc,
-            remote,
-            peer,
-            from_phone(full, SLOT, &[8, 3, 34, 0], Some(&channel))?,
-        )?;
-        assert!(matches!(job.phase, Phase::Port { .. }));
+        let service = from_phone(full, SLOT, &[8, 3, 34, 0], Some(&channel))?;
+        assert!(matches!(
+            dispatch_frame(&mut active, peer, pc, remote, &service)?,
+            Dispatch::Accepted
+        ));
+        assert!(matches!(active.as_ref().unwrap().phase, Phase::Port { .. }));
         recv_frame(remote, WAIT)?;
     }
-    cancel(&mut Some(job), pc);
+    cancel(&mut active, pc);
+    assert!(active.is_none());
+    assert_eq!(*peer.fetch_keys.0[0], channel);
     recv_frame(remote, WAIT)?;
+    Ok(())
+}
+
+fn signed_sync(
+    phone: &SigningKey,
+    channel: &[u8],
+    service: &[u8],
+    context: u64,
+    challenge: &[u8],
+) -> Result<Vec<u8>> {
+    let credential = signed_credential(phone, challenge)?;
+    sync_frame(channel, service, context, &credential)
+}
+
+fn signed_credential(phone: &SigningKey, challenge: &[u8]) -> Result<Vec<u8>> {
+    let sig: Signature = phone.try_sign(challenge)?;
+    let mut proof = peer_bytes(10, challenge);
+    proof.extend(peer_bytes(18, sig.to_der().as_bytes()));
+    let role = [vec![8, 2], peer_bytes(26, &proof)].concat();
+    Ok([vec![8, 1], peer_bytes(26, &role)].concat())
+}
+
+fn sync_frame(channel: &[u8], service: &[u8], context: u64, credential: &[u8]) -> Result<Vec<u8>> {
+    let mut sync = integer(3, context);
+    sync.extend(peer_bytes(34, service));
+    sync.extend(peer_bytes(50, &seal(channel, credential)?));
+    let payload = [vec![8, 5], peer_bytes(50, &sync)].concat();
+    from_phone(42, 0, &payload, None)
+}
+
+fn binding(transfer: &[u8]) -> Vec<u8> {
+    [
+        integer(1, 12),
+        integer(2, 1),
+        integer(3, 42),
+        message(4, transfer),
+        message(5, &[6; 32]),
+    ]
+    .concat()
+}
+
+fn service_request(service: &[u8], channel: &[u8]) -> Result<Vec<u8>> {
+    let user = inner(1, 10, &binding(&[5; 32]));
+    let request = [message(2, service), message(3, &user)].concat();
+    from_phone(42, SLOT, &inner(1, 2, &request), Some(channel))
+}
+
+#[test]
+fn authenticated_invalid_service_and_port_are_terminal() -> Result<()> {
+    let (creds, phone, _) = devices(PeerKind(1));
+    let (mut pc, mut remote) = links()?;
+    let mut peer = Peer {
+        creds: &creds,
+        kind: PeerKind(1),
+        key: phone.verifying_key(),
+        main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
+        fetch_keys: &mut FetchKeys::default(),
+        address: remote.local_addr()?,
+    };
+    for sequence in [1, 2] {
+        let mut active = Some(Transfer::offer(sequence, "mock"));
+        let sync = signed_sync(&phone, &SESSION, SERVICE, 1, &[sequence; 32])?;
+        assert!(matches!(
+            dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &sync)?,
+            Dispatch::Accepted
+        ));
+        recv_frame(&mut remote, WAIT)?;
+        let (bad, stage, reason) = if sequence == 1 {
+            (
+                service_request(b"wrong", &SESSION)?,
+                "service_request",
+                "unexpected_message",
+            )
+        } else {
+            let bind = service_request(SERVICE, &SESSION)?;
+            assert!(matches!(
+                dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &bind)?,
+                Dispatch::Accepted
+            ));
+            recv_frame(&mut remote, WAIT)?;
+            (
+                codec::control(SLOT, 2, &binding(&[9; 32]), Some(&SESSION))?,
+                "port",
+                "binding_mismatch",
+            )
+        };
+        assert!(matches!(
+            dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &bad)?,
+            Dispatch::Rejected(Some(SessionEvent::ClipboardFailed(issue))) if (issue.stage, issue.reason) == (stage, reason)
+        ));
+        assert!(active.is_none());
+        recv_frame(&mut remote, WAIT)?;
+    }
     Ok(())
 }
 
@@ -83,6 +246,7 @@ fn serve_text(kind: PeerKind, peer_slot: bool, fetches: &[u8], channel: [u8; 32]
         kind,
         key: phone.verifying_key(),
         main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
         fetch_keys: &mut FetchKeys::default(),
         address: remote.local_addr()?,
     };
@@ -90,6 +254,25 @@ fn serve_text(kind: PeerKind, peer_slot: bool, fetches: &[u8], channel: [u8; 32]
         cancel_confirmed_fetch(&mut peer, &mut pc, &mut remote, seed, index % 2 == 1)?;
     }
     assert_eq!(peer.fetch_keys.0.len(), fetches.len().min(4));
+    let service: &[u8] = if peer_slot {
+        b"pcmanager:universalClipboard"
+    } else {
+        SERVICE
+    };
+    // First offer grants this proof, then ends before media. Replay the
+    // identical frame on the next offer, including on older Fetch contexts.
+    let context = if peer_slot { 134 } else { 1 };
+    let credential = signed_credential(&phone, &[3; 32])?;
+    let replay = sync_frame(&channel, service, context, &credential)?;
+    let mut first = Some(Transfer::offer(1, "first"));
+    assert!(matches!(
+        dispatch_frame(&mut first, &mut peer, &mut pc, &mut remote, &replay)?,
+        Dispatch::Accepted
+    ));
+    recv_frame(&mut remote, WAIT)?;
+    cancel(&mut first, &mut pc);
+    recv_frame(&mut remote, WAIT)?;
+
     let text = if peer_slot {
         // The reported send/offer failure was for 9,177 UTF-8 bytes.
         "汉".repeat(9177 / 3)
@@ -119,48 +302,20 @@ fn serve_text(kind: PeerKind, peer_slot: bool, fetches: &[u8], channel: [u8; 32]
         nested(&topic[1..], &[8, 1])?,
         &[0, 2, 0x22, if peer_slot { 4 } else { 5 }, 236, 0]
     );
-    let service: &[u8] = if peer_slot {
-        b"pcmanager:universalClipboard"
-    } else {
-        SERVICE
-    };
-    let challenge = [4; 32];
-    let sig: Signature = phone.try_sign(&challenge)?;
-    let sync = |challenge: &[u8]| -> Result<Vec<u8>> {
-        let mut proof = peer_bytes(10, challenge);
-        proof.extend(peer_bytes(18, sig.to_der().as_bytes()));
-        let role = [vec![8, 2], peer_bytes(26, &proof)].concat();
-        let group = [vec![8, 1], peer_bytes(26, &role)].concat();
-        // A hint above 1 can still name the main session, and vice versa.
-        let mut sync = integer(3, if peer_slot { 134 } else { 1 });
-        sync.extend(peer_bytes(34, service));
-        sync.extend(peer_bytes(50, &seal(&channel, &group)?));
-        let payload = [vec![8, 5], peer_bytes(50, &sync)].concat();
-        from_phone(42, 0, &payload, None)
-    };
     // Exercise actual session dispatch, not just handle(): the old exchange
     // discarded the entire offer after any proof error.
     let deadline = active.as_ref().unwrap().deadline;
-    let bad = if peer_slot {
-        let body = [
-            integer(3, 1),
-            message(4, service),
-            message(6, &seal(&[8; 32], b"old context")?),
-        ]
-        .concat();
-        from_phone(83, 0, &inner(5, 6, &body), None)?
+    let invalid = signed_sync(&creds.signer, &channel, service, context, &[4; 32])?;
+    let rerouted = from_phone_route(13, 83, 0, nested(&replay[4..], &[2, 1, 5])?, None)?;
+    // Each case is the first rejection in at least one run, so dispatch
+    // must report the replay reason for both unchanged and altered routes.
+    let attempts = if peer_slot {
+        [&rerouted, &replay, &invalid]
     } else {
-        sync(&[7; 32])?
+        [&replay, &rerouted, &invalid]
     };
-    let expected = if peer_slot {
-        "sync_credential_auth"
-    } else {
-        "sync_signature_invalid"
-    };
-    for attempt in 0..2 {
-        remote.send(&bad)?;
-        let frame = recv_frame(&mut pc, WAIT)?;
-        let outcome = dispatch(&mut active, frame[0], &frame[4..], &mut peer, &mut pc);
+    for (attempt, bad) in attempts.into_iter().enumerate() {
+        let outcome = dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, bad)?;
         if attempt == 0 {
             let Dispatch::Rejected(Some(SessionEvent::ClipboardRequestRejected(issue))) = outcome
             else {
@@ -168,7 +323,7 @@ fn serve_text(kind: PeerKind, peer_slot: bool, fetches: &[u8], channel: [u8; 32]
             };
             assert_eq!(
                 (issue.direction, issue.stage, issue.reason),
-                ("send", "offer", expected)
+                ("send", "offer", "sync_proof_replayed")
             );
         } else {
             assert!(matches!(outcome, Dispatch::Rejected(None)));
@@ -185,15 +340,22 @@ fn serve_text(kind: PeerKind, peer_slot: bool, fetches: &[u8], channel: [u8; 32]
             .receive(Instant::now() + Duration::from_millis(20))?
             .is_none()
     );
-    remote.send(&sync(&challenge)?)?;
-    let frame = recv_frame(&mut pc, WAIT)?;
+    assert_eq!(peer.offer_proofs.0.len(), 1);
+    // Reuse the exact same signed credential, as HyperOS does. Only the
+    // nonce and ciphertext change between these two valid requests.
+    let fresh = sync_frame(&channel, service, context, &credential)?;
+    assert_ne!(
+        nested(&replay[4..], &[2, 1, 5, 6, 6])?,
+        nested(&fresh[4..], &[2, 1, 5, 6, 6])?
+    );
     assert!(matches!(
-        dispatch(&mut active, frame[0], &frame[4..], &mut peer, &mut pc),
+        dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &fresh)?,
         Dispatch::Accepted
     ));
-    let mut job = active.unwrap();
+    let job = active.as_ref().unwrap();
     assert!(matches!(job.phase, Phase::Accept { .. }));
     assert!(job.wait_hint.is_none());
+    let route = (job.full, job.remote, job.deadline);
     let answer = recv_frame(&mut remote, WAIT)?;
     let proof = open(&channel, nested(&answer[4..], &[2, 1, 5, 6, 6])?)?;
     creds.signer.verifying_key().verify(
@@ -201,47 +363,39 @@ fn serve_text(kind: PeerKind, peer_slot: bool, fetches: &[u8], channel: [u8; 32]
         &Signature::from_der(nested(&proof, &[3, 3, 2])?)?,
     )?;
     let transfer = [5; 32];
-    let keys = |key: &[u8]| {
-        [
-            integer(1, 12),
-            integer(2, 1),
-            integer(3, 42),
-            message(4, key),
-            message(5, &[6; 32]),
-        ]
-        .concat()
-    };
-    let user = inner(1, 10, &keys(&transfer));
-    let request = [message(2, service), message(3, &user)].concat();
-    deliver(
-        &mut job,
-        &mut pc,
-        &mut remote,
-        &mut peer,
-        from_phone(42, SLOT, &inner(1, 2, &request), Some(&channel))?,
-    )?;
+    if channel != SESSION && fetches.len() >= 2 {
+        let other = peer
+            .fetch_keys
+            .0
+            .iter()
+            .find(|key| key[..] != channel)
+            .unwrap();
+        for wrong in [SESSION, **other] {
+            let frame = service_request(service, &wrong)?;
+            assert!(matches!(
+                dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &frame)?,
+                Dispatch::Ignored
+            ));
+            let pending = active.as_ref().unwrap();
+            assert!(
+                matches!(&pending.phase, Phase::Accept { channel: key, .. } if **key == channel)
+            );
+            assert_eq!((pending.full, pending.remote, pending.deadline), route);
+            assert!(
+                remote
+                    .receive(Instant::now() + Duration::from_millis(20))?
+                    .is_none()
+            );
+        }
+    }
+    let bind = service_request(service, &channel)?;
+    assert!(matches!(
+        dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &bind)?,
+        Dispatch::Accepted
+    ));
     let accept = recv_frame(&mut remote, WAIT)?;
     let accepted = open(&channel, nested(&accept[4..], &[2, 1, 5])?)?;
     assert_eq!(number(&accepted, 1)?, 2);
-    if channel != SESSION {
-        deliver(
-            &mut job,
-            &mut pc,
-            &mut remote,
-            &mut peer,
-            codec::control(SLOT, 2, &keys(&transfer), Some(&SESSION))?,
-        )?;
-        assert!(matches!(job.phase, Phase::Bound { .. }));
-    }
-    deliver(
-        &mut job,
-        &mut pc,
-        &mut remote,
-        &mut peer,
-        codec::control(SLOT, 2, &keys(&transfer), None)?,
-    )?;
-    assert_eq!(job.wait_hint, Some("unverified_port_request"));
-    assert!(matches!(job.phase, Phase::Bound { .. }));
     let stale_nonce = [
         integer(1, 12),
         integer(2, 1),
@@ -250,13 +404,6 @@ fn serve_text(kind: PeerKind, peer_slot: bool, fetches: &[u8], channel: [u8; 32]
         message(5, &[6; 32]),
     ]
     .concat();
-    deliver(
-        &mut job,
-        &mut pc,
-        &mut remote,
-        &mut peer,
-        codec::control(SLOT, 2, &stale_nonce, None)?,
-    )?;
     let stale_request = [
         integer(1, 13),
         integer(2, 1),
@@ -264,36 +411,45 @@ fn serve_text(kind: PeerKind, peer_slot: bool, fetches: &[u8], channel: [u8; 32]
         message(5, &[6; 32]),
     ]
     .concat();
-    deliver(
-        &mut job,
-        &mut pc,
-        &mut remote,
-        &mut peer,
-        codec::control(SLOT, 2, &stale_request, Some(&channel))?,
-    )?;
-    assert!(matches!(job.phase, Phase::Bound { .. }));
-    assert!(
-        deliver(
-            &mut job,
-            &mut pc,
-            &mut remote,
-            &mut peer,
-            codec::control(SLOT, 2, &keys(&[9; 32]), Some(&channel))?
-        )
-        .is_err()
-    );
-    deliver(
-        &mut job,
-        &mut pc,
-        &mut remote,
-        &mut peer,
-        codec::control(
-            if peer_slot { 11 } else { SLOT },
+    let mut ignored = Vec::new();
+    if channel != SESSION {
+        ignored.push(codec::control(
+            SLOT,
             2,
-            &keys(&transfer),
-            Some(&channel),
-        )?,
+            &binding(&transfer),
+            Some(&SESSION),
+        )?);
+    }
+    ignored.extend([
+        codec::control(SLOT, 2, &binding(&transfer), None)?,
+        codec::control(SLOT, 2, &stale_nonce, None)?,
+        codec::control(SLOT, 2, &stale_request, Some(&channel))?,
+    ]);
+    for frame in ignored {
+        assert!(matches!(
+            dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &frame)?,
+            Dispatch::Ignored
+        ));
+        assert!(matches!(
+            active.as_ref().unwrap().phase,
+            Phase::Bound { .. }
+        ));
+    }
+    assert_eq!(
+        active.as_ref().unwrap().wait_hint,
+        Some("unverified_port_request")
+    );
+    let request = codec::control(
+        if peer_slot { 11 } else { SLOT },
+        2,
+        &binding(&transfer),
+        Some(&channel),
     )?;
+    assert!(matches!(
+        dispatch_frame(&mut active, &mut peer, &mut pc, &mut remote, &request)?,
+        Dispatch::Accepted
+    ));
+    let mut job = active.unwrap();
     let response = recv_frame(&mut remote, WAIT)?;
     assert_eq!(&response[4..6], &[11, 1]);
     let control = open(&channel, &response[6..])?;
@@ -397,25 +553,12 @@ fn reject_evicted_foreign_and_reconnected_contexts_without_binding_or_replying()
         kind: PeerKind(1),
         key: phone.verifying_key(),
         main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
         fetch_keys: &mut keys,
         address: remote.local_addr()?,
     };
     let request = |seed: u8, signer: &SigningKey, context: u64| -> Result<_> {
-        let challenge = [17; 32];
-        let signature: Signature = signer.try_sign(&challenge)?;
-        let proof = [
-            message(1, &challenge),
-            message(2, signature.to_der().as_bytes()),
-        ]
-        .concat();
-        let credential = inner(1, 3, &inner(2, 3, &proof));
-        let sync = [
-            integer(3, context),
-            message(4, SERVICE),
-            message(6, &seal(&[seed; 32], &credential)?),
-        ]
-        .concat();
-        from_phone(42, 0, &inner(5, 6, &sync), None)
+        signed_sync(signer, &[seed; 32], SERVICE, context, &[17; 32])
     };
     let mut reject = |peer: &mut Peer<'_>, frame: Vec<u8>, reason| -> Result<()> {
         let mut active = Some(Transfer::offer(1, "fixture"));
@@ -454,5 +597,120 @@ fn reject_evicted_foreign_and_reconnected_contexts_without_binding_or_replying()
             .receive(Instant::now() + Duration::from_millis(20))?
             .is_none()
     );
+    Ok(())
+}
+
+#[test]
+fn reverse_png_offer_uses_cancelled_fetch_and_plain_stream_port() -> Result<()> {
+    use crate::clipboard::Picture;
+    use crate::lyra::clipboard::{ClipboardEvent, clipboard_event};
+
+    let (creds, phone, _) = devices(PeerKind(1));
+    let (mut pc, mut remote) = links()?;
+    let mut peer = Peer {
+        creds: &creds,
+        kind: PeerKind(1),
+        key: phone.verifying_key(),
+        main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
+        fetch_keys: &mut FetchKeys::default(),
+        address: remote.local_addr()?,
+    };
+    cancel_confirmed_fetch(&mut peer, &mut pc, &mut remote, 21, true)?;
+    let channel = [21; 32];
+    let transfer = [5; 32];
+    let source = Arc::new(Mutex::new(png(1, 1)));
+    let dest = Arc::new(Mutex::new(png(2, 2)));
+    let mut sender = ClipboardSync::simulated_images(source.clone(), true);
+    let mut receiver = ClipboardSync::simulated_images(dest.clone(), true);
+    let original = png(192, 31);
+    assert!(original.len() > 131072);
+    *source.lock().unwrap() = original.clone();
+    let mut tx = None;
+    crate::lyra::flush_clipboard(&mut sender, &mut tx, &mut pc, &SESSION, &mut |e| {
+        assert!(matches!(e, SessionEvent::ClipboardImageOffered));
+        Ok(())
+    })?;
+    let frame = recv_frame(&mut remote, WAIT)?;
+    let notification = open(&SESSION, &frame[6..])?;
+    let topic = nested(&notification[1..], &[8, 1])?;
+    assert_eq!(&topic[..5], &[0, 2, 0x22, 5, 157]);
+    assert!(topic.ends_with(b".png") && topic.len() < 64);
+    let Some(ClipboardEvent::Image(query)) = clipboard_event(&notification) else {
+        bail!("missing PNG topic")
+    };
+
+    let sync = signed_sync(&phone, &channel, SERVICE, 1, &[9; 32])?;
+    assert!(matches!(
+        dispatch_frame(&mut tx, &mut peer, &mut pc, &mut remote, &sync)?,
+        Dispatch::Accepted
+    ));
+    let grant = recv_frame(&mut remote, WAIT)?;
+    open(&channel, nested(&grant[4..], &[2, 1, 5, 6, 6])?)?;
+    let service = service_request(SERVICE, &channel)?;
+    assert!(matches!(
+        dispatch_frame(&mut tx, &mut peer, &mut pc, &mut remote, &service)?,
+        Dispatch::Accepted
+    ));
+    let accept = recv_frame(&mut remote, WAIT)?;
+    let accepted = open(&channel, nested(&accept[4..], &[2, 1, 5])?)?;
+    assert_eq!(number(&accepted, 1)?, 2);
+    let request = codec::control(SLOT, 2, &binding(&transfer), Some(&channel))?;
+    assert!(matches!(
+        dispatch_frame(&mut tx, &mut peer, &mut pc, &mut remote, &request)?,
+        Dispatch::Accepted
+    ));
+    let reply = recv_frame(&mut remote, WAIT)?;
+    assert_eq!(&reply[4..6], &[11, 0]);
+    let port = codec::port_message(&reply[6..], 3)?;
+    assert_eq!(number(port, 1)?, 12);
+    assert_ne!(number(port, 3)?, 0);
+
+    // The simulated phone has requested the port above. Feed the actual
+    // plaintext reply through its delayed, authenticated media association.
+    let mut phone_job = Transfer::fetch_image(query, receiver.snapshot()?, "1234", &mut remote)?;
+    recv_frame(&mut pc, WAIT)?;
+    phone_job.remote = 11;
+    phone_job.phase = Phase::Port {
+        id: 12,
+        transfer: Zeroizing::new(transfer),
+        channel: Zeroizing::new(channel),
+        retry: Instant::now(),
+        remaining: 0,
+        hint: None,
+    };
+    let mut rx = Some(phone_job);
+    assert!(matches!(
+        dispatch(&mut rx, reply[0], &reply[4..], &mut peer, &mut remote),
+        Dispatch::Ignored
+    ));
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut received = false;
+    let mut sent = false;
+    while tx.is_some() || rx.is_some() {
+        tick(&mut tx, &mut pc, &mut sender, &mut |event| {
+            assert!(
+                matches!(event, SessionEvent::ClipboardImageSent { bytes } if bytes == original.len())
+            );
+            sent = true;
+            Ok(())
+        })?;
+        tick(&mut rx, &mut remote, &mut receiver, &mut |event| {
+            assert!(
+                matches!(event, SessionEvent::ClipboardImageReceived { bytes } if bytes == original.len())
+            );
+            received = true;
+            Ok(())
+        })?;
+        ensure!(Instant::now() < deadline, "image transfer timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(sent && received);
+    assert_eq!(*dest.lock().unwrap(), original);
+    assert_eq!(
+        Picture::decode(&dest.lock().unwrap()).unwrap().digest(),
+        Picture::decode(&original).unwrap().digest()
+    );
+    assert!(receiver.poll_for_send()?.is_none());
     Ok(())
 }

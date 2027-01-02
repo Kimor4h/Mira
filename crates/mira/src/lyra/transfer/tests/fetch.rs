@@ -132,6 +132,7 @@ fn fetch_text(
         kind,
         key: phone.verifying_key(),
         main_session: &SESSION,
+        offer_proofs: &mut OfferProofs::default(),
         fetch_keys: &mut FetchKeys::default(),
         address: remote.local_addr()?,
     };
